@@ -317,6 +317,33 @@ def _fmt(v: np.ndarray) -> str:
     return "[" + ", ".join(f"{x:.3g}" for x in v) + "]"
 
 
+def _placed(cut: dict[str, Any], blo: np.ndarray, bhi: np.ndarray,
+            diag: float, margin: float) -> tuple[trimesh.Trimesh, np.ndarray, list[np.ndarray]]:
+    """The cutter, the centre it is put at on a body spanning blo..bhi, and the matrix of each copy."""
+    mesh = _cutter(cut, 2 * diag + 2 * margin)
+    clo, chi = mesh.bounds
+    centre = (blo + bhi) / 2 if cut.get("position") is None else np.array(vec3(cut["position"]))
+    for word in _words(cut.get("side")):
+        axis, sign = SIDES[word]
+        centre[axis] = (bhi[axis] - chi[axis]) if sign > 0 else (blo[axis] - clo[axis])
+    return mesh, centre, [translation(centre) @ c for c in patterns.copies(cut.get("pattern"))]
+
+
+def cutters(body: trimesh.Trimesh, cuts: list[dict[str, Any]]) -> list[m3.Manifold]:
+    """The cuts' shapes placed on `body` as apply() places them (to cut the same holes in a reshaped body)."""
+    blo, bhi = body.bounds
+    diag = float(np.linalg.norm(bhi - blo))
+    tol, margin = max(1e-6, 1e-4 * diag), max(1e-5, 2e-3 * diag)
+    out = []
+    for i, cut in enumerate(cuts):
+        mesh, _, places = _placed(cut, blo, bhi, diag, margin)
+        for place in places:
+            verts = transform_points(place, np.asarray(mesh.vertices))
+            _push_flush_faces(verts, blo, bhi, tol, margin)
+            out.append(_manifold(trimesh.Trimesh(verts, mesh.faces, process=False), f"cuts[{i}] ({cut['shape']})"))
+    return out
+
+
 def apply(body: trimesh.Trimesh, cuts: list[dict[str, Any]],
           round_body: bool = False) -> tuple[trimesh.Trimesh, list[str]]:
     """
@@ -336,19 +363,12 @@ def apply(body: trimesh.Trimesh, cuts: list[dict[str, Any]],
     all_cutters: list[m3.Manifold] = []
     positioned = [(j, vec3(c["position"])) for j, c in enumerate(cuts) if c.get("position") is not None]
     for i, cut in enumerate(cuts):
-        mesh = _cutter(cut, 2 * diag + 2 * margin)
-        clo, chi = mesh.bounds
-        centre = (blo + bhi) / 2 if cut.get("position") is None else np.array(vec3(cut["position"]))
-        for word in _words(cut.get("side")):
-            axis, sign = SIDES[word]
-            centre[axis] = (bhi[axis] - chi[axis]) if sign > 0 else (blo[axis] - clo[axis])
-        copies = patterns.copies(cut.get("pattern"))
+        mesh, centre, places = _placed(cut, blo, bhi, diag, margin)
         sided = {SIDES[w][0] for w in _words(cut.get("side"))}
         missed: list[np.ndarray] = []
         placed: list[np.ndarray] = []
         opened = None
-        for c in copies:
-            place = translation(centre) @ c
+        for place in places:
             placed.append(place[:3, 3])
             verts = transform_points(place, np.asarray(mesh.vertices))
             edge = _breaks_edge(verts, blo, bhi, tol, sided)

@@ -237,6 +237,12 @@ class TestParsing:
         [c] = parse_tool_calls(msg, self.NAMES)
         assert c.parse_error
 
+    def test_malformed_json_is_not_sent_back_in_the_history(self):
+        # llama-server parses the history's tool calls and failed the next turn on it (Qwen3-4B).
+        msg = {"tool_calls": [{"id": "c1", "function": {"name": "ado_get_work_item", "arguments": '{"id": "5'}}]}
+        turn = adapters.AssistantTurn(content="", tool_calls=parse_tool_calls(msg, self.NAMES))
+        json.loads(turn.as_message()["tool_calls"][0]["function"]["arguments"])
+
     def test_fallback_hermes_tags(self):
         msg = {"content": '<think>hmm</think><tool_call>{"name": "ado_get_work_item", "arguments": {"id": 9}}</tool_call>'}
         [c] = parse_tool_calls(msg, self.NAMES)

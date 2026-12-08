@@ -27,7 +27,8 @@ from typing import Any, AsyncIterator
 from oprel.server import db
 from oprel.server.services.context import logger
 from oprel.server.tools import store
-from oprel.server.tools.adapters import ContextFullError, ModelAdapterError, SamplingParams, resolve_adapter
+from oprel.server.tools.adapters import (AssistantTurn, ContextFullError, ModelAdapterError, SamplingParams,
+                                         resolve_adapter)
 from oprel.server.tools.connections import BoundTool, resolve_active_tools
 from oprel.server.tools.executor import error_result, execute, prepare_arguments
 from oprel.tools.base import ToolCall, ToolResult
@@ -241,6 +242,17 @@ def _persist_final(state: dict[str, Any], content: str) -> None:
 # core
 # ---------------------------------------------------------------------------
 
+def _tool_schema(b: BoundTool, plan: str | None) -> dict[str, Any]:
+    schema = b.tool.to_openai_schema()
+    if not plan:
+        return schema
+    try:
+        return b.integration.planned_tool_schema(schema, plan)
+    except Exception as exc:  # a trim must never cost the tool
+        logger.warning(f"planned_tool_schema failed for {b.integration.id}: {exc}")
+        return schema
+
+
 async def _drive(state: dict[str, Any], bound: list[BoundTool]) -> AsyncIterator[dict[str, Any]]:
     """
     Continue the loop from `state`: first drain queued tool calls, then alternate
@@ -248,7 +260,7 @@ async def _drive(state: dict[str, Any], bound: list[BoundTool]) -> AsyncIterator
     hits the iteration cap.
     """
     by_name = {b.name: b for b in bound}
-    schemas = [b.tool.to_openai_schema() for b in bound]
+    schemas = [_tool_schema(b, state.get("plan")) for b in bound]
     params = SamplingParams(**state["params"])
     conv_id = state.get("conversation_id")
 
@@ -320,7 +332,8 @@ async def _drive(state: dict[str, Any], bound: list[BoundTool]) -> AsyncIterator
                 yield record(_event_for_result(result))
                 continue
             yield record(_event_for_call(b, call, arguments, "auto"))
-            result = await execute(b, call, arguments, conversation_id=conv_id, approval="auto")
+            result = await execute(b, call, arguments, conversation_id=conv_id, approval="auto",
+                                   plan=state.get("plan"))
             if b.tool.kind == "write" and b.integration.requires_connection:
                 state["auto_writes"] += 1
             if not result.ok:
@@ -498,7 +511,7 @@ async def _plan_first(state: dict[str, Any], bound: list[BoundTool], messages: l
         return
     plan = _THINK.sub("", turn.content or "").strip()
     try:
-        plan = planner.clean_plan(plan).strip() or plan
+        plan = planner.clean_plan(plan, text).strip() or plan
     except Exception as exc:  # a tidy-up must never cost the plan
         logger.warning(f"clean_plan failed for {planner.id}: {exc}")
     if not plan:
@@ -507,10 +520,26 @@ async def _plan_first(state: dict[str, Any], bound: list[BoundTool], messages: l
     existing = "\n\n".join(m["content"] for m in messages if m.get("role") == "system"
                            and isinstance(m.get("content"), str) and m["content"].strip())
     state["messages"][0] = {"role": "system", "content": _system_prompt(bound, existing, conv_id, planned=True)}
-    state["messages"][-1] = {**last, "content": planner.plan_request(text, plan)}
+    request = planner.plan_request(text, plan)
+    try:
+        calls = planner.plan_calls(plan)
+    except Exception as exc:  # the model draws it instead
+        logger.warning(f"plan_calls failed for {planner.id}: {exc}")
+        calls = []
+    if calls:
+        request += "\n\n" + planner.plan_drawn_note if planner.plan_drawn_note else ""
+    state["messages"][-1] = {**last, "content": request}
     event = {"type": "plan", "text": plan}
     state["events"].append(event)  # saved with the reply, so the plan card survives a reload
     yield event
+    if calls:
+        # The plan carried out as written, before the model's first turn. Live with Qwen3-8B at 4k, the
+        # plan fitted but writing a twelve-object call from it did not: four tries, each cut off mid-JSON.
+        # In the history the call shows as "{}": its arguments only repeat the plan in the request.
+        tool_calls = [ToolCall(id=f"call_plan_{i}", name=name, arguments=args, raw_arguments="{}")
+                      for i, (name, args) in enumerate(calls)]
+        state["messages"].append(AssistantTurn(content="", tool_calls=tool_calls).as_message())
+        state["queue"] = [{"call": _call_to_dict(c)} for c in tool_calls]
 
 
 class ApprovalError(ValueError):
@@ -570,7 +599,8 @@ async def resume_after_approval(
         yield record(_event_for_result(result))
     else:
         yield record(_event_for_call(b, call, arguments, "manual"))
-        result = await execute(b, call, arguments, conversation_id=conv_id, approval="manual")
+        result = await execute(b, call, arguments, conversation_id=conv_id, approval="manual",
+                               plan=state.get("plan"))
         yield record(_event_for_result(result))
 
     _add_result(state, b if approve else None, result)

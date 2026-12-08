@@ -24,14 +24,14 @@ from typing import Any, Iterable
 import numpy as np
 import trimesh
 
-from oprel.integrations.scene3d.engine import attach, cuts, intent, merge, patterns, sweep
+from oprel.integrations.scene3d.engine import attach, cuts, intent, merge, patterns, sweep, web
 from oprel.integrations.scene3d.engine.merge import MergedSolid
 from oprel.integrations.scene3d.engine.frame import (
     IDENTITY, aabb, rotation_deg, transform_points, translation, vec3,
 )
 from trimesh import transformations as tf
 from oprel.integrations.scene3d.engine.registry import get_shape, shape_names
-from oprel.integrations.scene3d.engine.schema import ALIGN_WORDS, PORT_SIDES, TOWARD, object_schema
+from oprel.integrations.scene3d.engine.schema import ALIGN_WORDS, PORT_SIDES, TOWARD, VERTICAL, object_schema
 from oprel.integrations.scene3d.engine.shapes import parts
 from oprel.integrations.scene3d.engine.shapes.paths import ATTACHED, PORTED
 from oprel.tools.validation import ToolArgumentError, validate_arguments
@@ -127,6 +127,28 @@ def _between(obj: dict[str, Any]) -> list[str] | None:
     return (obj.get("placement") or {}).get("between")
 
 
+def _ends(obj: dict[str, Any]) -> list[str] | None:
+    """
+    Heights a spanning bar's two ends meet ("ends": ["top", "bottom"]): set, the bar slopes from one to the
+    other ("a strut from the top of the plate down to the top of the hub"). Left out of the model's schema.
+    """
+    ends = (obj.get("placement") or {}).get("ends")
+    return ends if isinstance(ends, list) and len(ends) == 2 and all(e in VERTICAL for e in ends) else None
+
+
+def _end_height(lo: np.ndarray, hi: np.ndarray, word: str, h: float) -> float:
+    """Where a bar h tall meets an object at its bottom / centre / top, the bar inside it."""
+    return {"bottom": lo[1] + h / 2, "top": hi[1] - h / 2}.get(word, (lo[1] + hi[1]) / 2)
+
+
+def _slope(boxes: list[tuple[np.ndarray, np.ndarray]], ends: list[str], h: float) -> tuple[float, float, float]:
+    """(horizontal run, rise, height of the middle) of a bar from the first object's centre to the second's."""
+    (alo, ahi), (blo, bhi) = boxes
+    d = (blo + bhi) / 2 - (alo + ahi) / 2
+    ya, yb = _end_height(alo, ahi, ends[0], h), _end_height(blo, bhi, ends[1], h)
+    return float(np.hypot(d[0], d[2])), yb - ya, (ya + yb) / 2
+
+
 def _spans(obj: dict[str, Any], params: dict[str, Any]) -> bool:
     """A box placed between two objects without a width: it joins them (a plate, a beam, a bridge)."""
     return obj["shape"] == "box" and bool(_between(obj)) and "width" not in params
@@ -194,6 +216,12 @@ def _from_diameters(params: dict[str, Any], known: dict[str, Any]) -> dict[str, 
         if target in known and target not in params and isinstance(value, (int, float)) and key not in known:
             params[target] = value / 2
             params.pop(key)
+    if "length" in known and "depth" not in known and "length" not in params and isinstance(params.get("depth"), (int, float)):
+        # A beam or pipe given the box sizes (Qwen3-4B: an arm as a beam "width 0.03 height 0.02 depth 0.15"):
+        # depth is its length, running front to back.
+        params["length"] = params.pop("depth")
+        if "axis" in known and "axis" not in params:
+            params["axis"] = "z"
     return params
 
 
@@ -518,6 +546,10 @@ class _Resolver:
                 dx, dz = cb[0] - ca[0], cb[2] - ca[2]
                 yaw = np.degrees(np.arctan2(-dz, dx)) if abs(dx) + abs(dz) > 1e-9 else 0.0
                 r = rotation_deg([0, yaw, 0])
+                ends = _ends(obj)
+                if ends and obj.get("_span"):
+                    run, rise, _ = _slope(self.between_boxes(oid), ends, float(obj["params"].get("height", 0)))
+                    r = r @ tf.rotation_matrix(np.arctan2(rise, run), [0, 0, 1])  # tilted up along its width
             else:
                 r = rotation_deg(obj.get("rotation"))
             if np.allclose(r, IDENTITY):
@@ -550,7 +582,13 @@ class _Resolver:
                 return meshing[1] + np.array(vec3(placement.get("offset")))
             own_pts = transform_points(self.rotation(oid), self.extent(oid))
             if placement.get("between"):
-                return _place_between(self.between_boxes(oid), own_pts, placement)
+                t = _place_between(self.between_boxes(oid), own_pts, placement)
+                ends = _ends(obj)
+                if ends and obj.get("_span"):
+                    _, _, mid = _slope(self.between_boxes(oid), ends, float(obj["params"].get("height", 0)))
+                    lo, hi = aabb(own_pts)
+                    t[1] = mid - (lo[1] + hi[1]) / 2 + vec3(placement.get("offset"))[1]
+                return t
             ref = placement["relative_to"]
             ref_pts = self._points_in_content_frame(oid, ref, self._parent(oid))
             if obj["shape"] == "nut" and self.objs[ref]["shape"] == "bolt":
@@ -822,12 +860,33 @@ def _detached_parts(scene: CompiledScene, instance_boxes: dict[str, list[tuple[n
         for box in boxes:
             if box[0][1] <= _TOUCH_TOL:
                 continue  # stands on the ground
-            gaps = sorted((_box_gap(box, ob), other) for other, ob in others)
+            gaps = sorted(((_box_gap(box, ob), other, ob) for other, ob in others), key=lambda g: g[:2])
             if not gaps or gaps[0][0] > _TOUCH_TOL:
-                nearest = f": it is {gaps[0][0]:.3f} m from '{gaps[0][1]}'" if gaps else ""
-                out.append(f"'{oid}' touches nothing{nearest}. Move or resize it so the parts connect.")
+                if not gaps:
+                    out.append(f"'{oid}' touches nothing. Move or resize it so the parts connect.")
+                    break
+                gap, near, nbox = gaps[0]
+                out.append(f"'{oid}' touches nothing: it is {gap:.3f} m from '{near}'. "
+                           + _touching_fix(scene.objects[oid].spec, near, box, nbox))
                 break
     return out
+
+
+def _touching_fix(spec: dict[str, Any], near: str, box: tuple[np.ndarray, np.ndarray],
+                  nbox: tuple[np.ndarray, np.ndarray]) -> str:
+    """
+    The exact change that makes a loose part touch. Qwen3-8B (live): told only "move or resize it so the
+    parts connect", it sent five updates in a row that left a lug 10 mm off its twin.
+    """
+    pl = spec.get("placement") if isinstance(spec.get("placement"), dict) else {}
+    if pl.get("relative_to") and float(pl.get("gap") or 0) > 0:
+        fix = {k: v for k, v in pl.items() if k != "gap"}
+        return f"Its gap holds it off: send \"placement\": {json.dumps(fix)} on '{spec['id']}' (no gap)."
+    d = (box[0] + box[1]) / 2 - (nbox[0] + nbox[1]) / 2
+    axis = int(np.argmax(np.abs(d) / np.maximum(nbox[1] - nbox[0], 1e-9)))
+    side = [("left", "right"), ("bottom", "top"), ("back", "front")][axis][int(d[axis] > 0)]
+    return (f"Make it touch: send \"placement\": {{\"relative_to\": \"{near}\", \"side\": \"{side}\"}} "
+            f"on '{spec['id']}'.")
 
 
 def _misplaced_twins(scene: CompiledScene, instance_boxes: dict[str, list[tuple[np.ndarray, np.ndarray]]]) -> list[str]:
@@ -905,6 +964,34 @@ def _odd_proportions(scene: CompiledScene) -> list[str]:
 
 # Solid all the way through: one standing inside another is never meant (a vase or a table has room inside).
 _SOLID_SHAPES = {"box", "cylinder", "cone", "sphere", "capsule"}
+_OPENING = re.compile(r"hole|slot|opening|cut.?out|bore", re.IGNORECASE)
+
+
+def _piled_up(scene: CompiledScene) -> list[str]:
+    """
+    Four or more parts on one spot, none placed: a list of parts with no layout. Seen with Qwen3-8B,
+    a nine-part bracket with sizes and no positions: every part inside the others at the origin.
+    Names the placement to send for each, against the one listed before it.
+    """
+    spots: dict[tuple, list[CompiledObject]] = {}
+    for co in scene.objects.values():
+        s = co.spec
+        if co.built is None or len(co.instances) != 1 or s.get("placement") or s.get("pattern"):
+            continue
+        lo, hi = co.bbox
+        key = (s.get("parent"), *np.round([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2], 3))
+        spots.setdefault(key, []).append(co)
+    out = []
+    for (_, x, y, z), pile in spots.items():
+        if len(pile) < 4:
+            continue
+        ids = [co.id for co in pile]
+        fixes = "; ".join(f"'{b}': {{\"relative_to\": \"{a}\", \"side\": \"right\"}}" for a, b in zip(ids, ids[1:3]))
+        out.append(
+            f"{', '.join(repr(i) for i in ids)} are all on one spot [{x:g}, {y:g}, {z:g}], inside each other. Give "
+            f"each a placement against a part listed before it, where the user said it goes (side right/left/top/"
+            f"front/back, or \"between\": [a, b] for a part joining two), e.g. {fixes}.")
+    return out
 
 
 def _inside_another(scene: CompiledScene) -> list[str]:
@@ -919,6 +1006,8 @@ def _inside_another(scene: CompiledScene) -> list[str]:
     for small in cands:
         if small.spec["shape"] == "box":
             continue  # often a plate or beam meant to reach into things; `between` covers joining
+        if _OPENING.search(f"{small.id} {small.spec.get('label') or ''}"):
+            continue  # a hole drawn as a solid: moving it beside the other is the wrong fix (the tools cut it)
         slo, shi = small.bbox
         for big in cands:
             blo, bhi = big.bbox
@@ -944,6 +1033,7 @@ def _inside_another(scene: CompiledScene) -> list[str]:
 
 
 _JOIN_WORDS = re.compile(r"join|connect|link|bridge|beam|plate|web|brace|strut|rail", re.IGNORECASE)
+_MAIN_WORDS = re.compile(r"mount|base|main|body|frame", re.IGNORECASE)
 
 
 def _loose_connectors(scene: CompiledScene) -> list[str]:
@@ -953,9 +1043,19 @@ def _loose_connectors(scene: CompiledScene) -> list[str]:
     stayed behind when one cylinder was moved.
     """
     out: list[str] = []
+
+    def refs(spec: dict[str, Any]) -> set[str]:
+        pl = spec.get("placement") if isinstance(spec.get("placement"), dict) else {}
+        return {pl.get("relative_to"), *(pl.get("between") or [])} - {None}
+
+    leaned_on = set().union(*(refs(c.spec) for c in scene.objects.values())) if scene.objects else set()
     for co in scene.objects.values():
         name = f"{co.id} {co.spec.get('label', '')}"
         if co.built is None or co.spec["shape"] != "box" or _between(co.spec) or not _JOIN_WORDS.search(name):
+            continue
+        if _MAIN_WORDS.search(name) or co.id in leaned_on:
+            # Qwen3-8B (live): "mounting_plate" was told to go between two struts, did, and the placements
+            # went round in a circle for four calls. A part others are placed against is not a loose connector.
             continue
         size = co.bbox[1] - co.bbox[0]
         if size[1] < 0.25 * min(size[0], size[2]):
@@ -963,6 +1063,7 @@ def _loose_connectors(scene: CompiledScene) -> list[str]:
         others = sorted(
             (_box_gap(co.bbox, other.bbox), other.id) for other in scene.objects.values()
             if other is not co and other.built is not None and other.spec.get("parent") == co.spec.get("parent")
+            and co.id not in refs(other.spec)  # placed against it: "between" them would be circular
         )
         if len(others) < 2 or sum(gap <= _TOUCH_TOL for gap, _ in others) >= 2:
             continue
@@ -1218,6 +1319,7 @@ def _warnings(scene: CompiledScene, objs: dict[str, dict[str, Any]]) -> list[str
             out.append(_below_ground(oid, lowest, co.spec, objs))
 
     out.extend(_overhanging_supports(scene))
+    out.extend(_piled_up(scene))
     out.extend(_inside_another(scene))
     out.extend(_loose_connectors(scene))
     out.extend(_detached_parts(scene, instance_boxes))
@@ -1326,6 +1428,10 @@ def compile_scene(objects: list[dict[str, Any]]) -> CompiledScene:
                 continue
             d = (blo + bhi) / 2 - (alo + ahi) / 2
             width = float(np.hypot(d[0], d[2]))
+            ends = _ends(objs[oid])
+            if ends:
+                run, rise, _ = _slope([(alo, ahi), (blo, bhi)], ends, float(objs[oid]["params"].get("height", 0)))
+                width = float(np.hypot(run, rise))
             a, b = _between(objs[oid])
             if width < 1e-4:
                 errors.append(f"'{oid}' is between '{a}' and '{b}', but they stand on the same spot, so there is "
@@ -1334,6 +1440,37 @@ def compile_scene(objects: list[dict[str, Any]]) -> CompiledScene:
             objs[oid]["params"]["width"] = round(width, 6)
             built[oid] = _build("box", json.dumps(objs[oid]["params"], sort_keys=True),
                                 json.dumps(objs[oid].get("cuts") or [], sort_keys=True))
+        if errors:
+            raise SceneError(errors)
+        resolver = _Resolver(objs, built)
+    webs = [oid for oid, obj in objs.items() if obj["shape"] == "web"]
+    if webs:
+        # Webs fill between bars that are placed now (engine/web.py): drawn as an extrude where they are.
+        for oid in webs:
+            pair = _between(objs[oid])
+            if not pair or len(pair) != 2:
+                errors.append(f"'{oid}' (web): place it between two bars: \"placement\": {{\"between\": [\"a\", \"b\"]}}")
+                continue
+            parent = resolver._parent(oid)
+            try:
+                # The parts round it (the hub, the plate): its windows open in the space they leave.
+                around = [resolver._points_in_content_frame(oid, other, parent) for other, o in objs.items()
+                          if other not in (oid, *pair) and built.get(other) is not None and o["shape"] != "web"
+                          and resolver._parent(other) == parent and not o.get("_web_of")]
+                params, at = web.outline(*(resolver._points_in_content_frame(oid, ref, parent) for ref in pair),
+                                         windows=objs[oid]["params"].get("windows", 2),
+                                         thickness=(objs[oid].get("params") or {}).get("thickness"),
+                                         others=around)
+                built[oid] = _build("extrude", json.dumps(params, sort_keys=True),
+                                    json.dumps(objs[oid].get("cuts") or [], sort_keys=True))
+            except ToolArgumentError as exc:
+                errors.append(f"'{oid}' (web): {exc}")
+                continue
+            except SceneError as exc:
+                errors.extend(exc.errors)
+                continue
+            spec = {k: v for k, v in objs[oid].items() if k not in ("placement", "rotation")}
+            objs[oid] = {**spec, "shape": "extrude", "params": params, "position": at, "_web_of": pair}
         if errors:
             raise SceneError(errors)
         resolver = _Resolver(objs, built)
@@ -1384,7 +1521,8 @@ def compile_scene(objects: list[dict[str, Any]]) -> CompiledScene:
         raise SceneError([f"The scene has {scene.triangles} triangles; the limit is {MAX_TRIANGLES}. "
                           f"Lower 'segments' or the number of copies."])
     try:
-        scene.merged = merge.merge_groups(scene.objects)
+        scene.merged = merge.merge_groups(scene.objects, lambda oid: _build(
+            objs[oid]["shape"], json.dumps(objs[oid]["params"], sort_keys=True)).mesh)
     except ToolArgumentError as exc:
         raise SceneError([f"Could not merge: {exc}"]) from exc
     scene.warnings = _warnings(scene, objs) + _split_merges(scene)

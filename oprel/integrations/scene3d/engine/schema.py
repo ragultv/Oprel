@@ -33,6 +33,8 @@ PLACEMENT_SCHEMA: dict[str, Any] = {
         "toward": {"type": "string", "enum": list(TOWARD)},
         "gap": {"type": "number", "minimum": 0, "maximum": 1000},
         "offset": _VEC3,
+        # the heights a spanning bar's ends meet (compiler._ends); set from plans, not shown to the model
+        "ends": {"type": "array", "items": {"type": "string", "enum": VERTICAL}, "maxItems": 2, "x-internal": True},
     },
 }
 

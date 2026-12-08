@@ -72,13 +72,24 @@ class Integration(ABC):
         """Should this user message be planned before the tools are called?"""
         return False
 
-    def clean_plan(self, plan: str) -> str:
-        """Fix the planner's known slips before the tool step sees the plan."""
+    def clean_plan(self, plan: str, text: str = "") -> str:
+        """Fix the planner's known slips before the tool step sees the plan (`text`: the request)."""
         return plan
 
     def plan_request(self, text: str, plan: str) -> str:
         """The user message the tool step sees: the request with the plan attached."""
         return f"{text}\n\nPlan:\n{plan}"
+
+    # Added to the planned request when plan_calls() drew the plan, so the model fixes and replies.
+    plan_drawn_note: str = ""
+
+    def plan_calls(self, plan: str) -> list[tuple[str, dict[str, Any]]]:
+        """Tool calls that carry out the plan as written, run before the model's first turn (none: it does them)."""
+        return []
+
+    def planned_tool_schema(self, schema: dict[str, Any], plan: str) -> dict[str, Any]:
+        """A tool's definition for the tool step once a plan is attached (e.g. trimmed to what it uses)."""
+        return schema
 
     # -- config ------------------------------------------------------------
 

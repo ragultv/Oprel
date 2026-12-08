@@ -54,6 +54,7 @@ async def execute(
     *,
     conversation_id: str | None,
     approval: str,
+    plan: str | None = None,
 ) -> ToolResult:
     started = time.perf_counter()
     status = "ok"
@@ -65,6 +66,7 @@ async def execute(
             config=dict(bound.connection["config"]),
             secrets=secrets,
             conversation_id=conversation_id,
+            plan=plan,
         )
         data = await asyncio.wait_for(bound.tool.handler(ctx, arguments), timeout=TOOL_TIMEOUT_SECONDS)
         data = data if isinstance(data, dict) else {"result": data}

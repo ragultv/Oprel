@@ -10,12 +10,13 @@ union is redone on every compile. The whole scene can also be fused for an STL d
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import manifold3d as m3
 import numpy as np
 import trimesh
 
+from oprel.integrations.scene3d.engine import organic
 from oprel.integrations.scene3d.engine.cuts import as_solid, to_trimesh
 
 
@@ -60,16 +61,28 @@ def merged_into(specs: dict[str, dict[str, Any]]) -> dict[str, str]:
     return {part: gid for gid in merged_roots(specs) for part in _descendants(gid, specs)}
 
 
-def merge_groups(objects: dict[str, Any]) -> dict[str, MergedSolid]:
-    """Fuse every merged group of a compiled scene (`objects`: id -> CompiledObject)."""
+def merge_groups(objects: dict[str, Any], uncut: Callable[[str], trimesh.Trimesh] | None = None) -> dict[str, MergedSolid]:
+    """
+    Fuse every merged group of a compiled scene (`objects`: id -> CompiledObject). A group with "smooth"
+    is blended into one organic solid (organic.py); `uncut(id)` gives a part's mesh before its cuts.
+    """
     specs = {oid: co.spec for oid, co in objects.items()}
     out: dict[str, MergedSolid] = {}
     for gid in merged_roots(specs):
         parts = [oid for oid in _descendants(gid, specs) if objects[oid].built is not None]
         items = [(objects[oid].built.mesh, m) for oid in parts for m in objects[oid].instances]
-        if items:
+        if not items:
+            continue
+        radius = (specs[gid].get("params") or {}).get("smooth")
+        soft = [oid for oid in parts if specs[oid]["shape"] in organic.SOFT_SHAPES]
+        if radius and soft and uncut is not None:
+            mesh, bodies = organic.smooth_union(
+                [(specs[oid]["shape"], specs[oid]["params"], specs[oid].get("cuts") or [],
+                  uncut(oid) if oid in soft else None, objects[oid].built.mesh, m)
+                 for oid in parts for m in objects[oid].instances], float(radius))
+        else:
             mesh, bodies = _union(items)
-            out[gid] = MergedSolid(mesh, bodies, tuple(parts))
+        out[gid] = MergedSolid(mesh, bodies, tuple(parts))
     return out
 
 

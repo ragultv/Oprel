@@ -96,8 +96,8 @@ def shape(
     return register
 
 
-def register_meshless(name: str, description: str) -> None:
-    _SHAPES[name] = ShapeDef(name, description, {}, (), None)
+def register_meshless(name: str, description: str, params: dict[str, Any] | None = None) -> None:
+    _SHAPES[name] = ShapeDef(name, description, params or {}, (), None)
 
 
 def _ensure_loaded() -> None:

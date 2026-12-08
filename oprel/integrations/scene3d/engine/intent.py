@@ -106,6 +106,8 @@ def removal_to_hole(obj: dict[str, Any]) -> str | None:
     it has a radius, else a box.
     """
     raw = obj.get("shape")
+    if isinstance(raw, str) and _key(raw) in _SUNK_WORDS:
+        return _sunk_to_hole(obj, raw)
     if not isinstance(raw, str) or _key(raw) not in _REMOVAL_WORDS:
         return None
     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
@@ -118,6 +120,33 @@ def removal_to_hole(obj: dict[str, Any]) -> str | None:
         inner = "cylinder" if "radius" in inner_params else "box"
     obj["shape"], obj["params"], obj["_hole"] = _key(inner), inner_params, True
     return f"Read '{raw}' as a {obj['shape']} hole."
+
+
+_SUNK_WORDS = {"pocket", "recess", "groove", "slot", "notch"}
+
+
+def _sunk_to_hole(obj: dict[str, Any], raw: str) -> str:
+    """
+    "front_window | pocket | length 160 height 40 depth 4 | in front of cabin" (Qwen3-8B, live, a car): no
+    shape 'pocket', so it was refused. A box (a cylinder with a radius) marked as a hole; a pocket, recess or
+    groove is sunk into the face it is placed on by its depth (_pocket), a slot or notch goes through.
+    """
+    params = dict(obj.get("params")) if isinstance(obj.get("params"), dict) else {}
+    for key in [k for k in params if k.endswith("diameter")]:
+        params[key[: -len("diameter")] + "radius"] = params.pop(key) / 2
+    if "radius" in params:
+        shape = "cylinder"
+        if "height" not in params and "depth" in params:
+            params["height"] = params.pop("depth")
+    else:
+        shape = "box"
+        if "width" not in params and "length" in params:
+            params["width"] = params.pop("length")
+        params.pop("length", None)
+    obj["shape"], obj["params"], obj["_hole"] = shape, params, True
+    if _key(raw) in ("pocket", "recess", "groove"):
+        obj["_pocket"] = True
+    return f"Read '{raw}' as a {shape} {_key(raw)} cut into the part it is on."
 
 
 def closest_shapes(word: str, n: int = 4) -> list[str]:

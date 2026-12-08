@@ -22,6 +22,8 @@ class ToolContext:
     config: dict[str, Any]
     secrets: dict[str, str]
     conversation_id: str | None = None
+    # The plan written for this request, when the integration plans first (see loop._plan_first).
+    plan: str | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], Awaitable[Any]]
@@ -49,9 +51,25 @@ class Tool:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": _public(self.parameters),
             },
         }
+
+
+def _public(schema: Any) -> Any:
+    """
+    The schema without properties marked "x-internal": accepted in calls (arguments are checked against the
+    full schema) but not offered to the model, e.g. values only the server's own planned calls set.
+    """
+    if isinstance(schema, list):
+        return [_public(v) for v in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: _public(v) for k, v in schema.items()}
+    if isinstance(schema.get("properties"), dict):
+        out["properties"] = {k: _public(v) for k, v in schema["properties"].items()
+                             if not (isinstance(v, dict) and v.get("x-internal"))}
+    return out
 
 
 @dataclass

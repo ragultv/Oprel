@@ -48,3 +48,11 @@ def extrude(p: dict[str, Any]) -> trimesh.Trimesh:
     if mesh.volume < 0:
         mesh.invert()
     return mesh
+
+
+@shape("web", "Plate filling between two bars (struts), with lightening windows: place it \"between\" the bars.",
+       {"thickness": length("Thickness (default half the bars' depth)"),
+        "windows": integer("Lightening windows", 0, 6, 2)})
+def web(p: dict[str, Any]) -> trimesh.Trimesh:
+    # A stand-in: the compiler draws the real outline (engine/web.py) once the bars are placed.
+    return trimesh.creation.box(extents=[0.01, 0.01, p.get("thickness") or 0.01])

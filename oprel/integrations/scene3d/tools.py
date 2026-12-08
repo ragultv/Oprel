@@ -14,17 +14,20 @@ from typing import Any
 import numpy as np
 
 from oprel.integrations.scene3d import store
+from oprel.integrations.scene3d.plan import plan_rows, where_to_placement
 from oprel.integrations.scene3d.repair import repair
 from oprel.integrations.scene3d.engine import CompiledScene, SceneError, compile_scene
 from oprel.integrations.scene3d.engine.compiler import CompiledObject
 from oprel.integrations.scene3d.engine.frame import vec3
-from oprel.integrations.scene3d.engine.registry import all_shapes
-from oprel.integrations.scene3d.engine import intent
+from oprel.integrations.scene3d.engine.registry import MAX_LEN, all_shapes, get_shape
+from oprel.integrations.scene3d.engine import intent, organic
+from oprel.integrations.scene3d.engine.shapes.primitives import box_eyes
 from oprel.integrations.scene3d.engine.cuts import CUTTERS, THROUGH
 from oprel.integrations.scene3d.engine.schema import PORT_SIDES, lean, object_schema, update_schema
 from oprel.integrations.scene3d.engine.shapes import parts
 from oprel.integrations.scene3d.engine.shapes.paths import PORTED
 from oprel.tools.base import Tool, ToolContext, ToolError
+from oprel.tools.validation import ToolArgumentError
 
 MAX_OBJECTS_PER_CALL = 60
 MAX_LISTED = 60  # objects described in one result (keeps it under the executor's size cap)
@@ -151,6 +154,248 @@ def _descendants(ids: set[str], objects: list[dict[str, Any]]) -> set[str]:
     return out
 
 
+# Standard parts read their own millimetres (an M10 bolt "length": 50 is 50 mm).
+_MM_SELF = {"bolt", "nut", "washer", "gear", "flange"}
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _length_keys(shape: Any) -> set[str]:
+    sd = get_shape(str(shape or "").lower())
+    return {k for k, s in sd.params.items() if s.get("type") == "number" and s.get("maximum") == MAX_LEN} if sd else set()
+
+
+def _sizes(obj: dict[str, Any], shape: Any) -> list[float]:
+    """The lengths an object (and its cuts) is given in its params."""
+    out: list[float] = []
+    for s, p in [(shape, obj.get("params"))] + [(c.get("shape"), c.get("params")) for c in obj.get("cuts") or []
+                                                 if isinstance(c, dict)]:
+        if s in _MM_SELF or not isinstance(p, dict):
+            continue
+        keys = _length_keys(s)
+        out += [float(v) for k, v in p.items() if k in keys and _num(v)]
+    return out
+
+
+def _millimetres(objs: list[Any], existing: list[dict[str, Any]], shape_of: Any) -> list[str]:
+    """
+    Sizes in millimetres on a scene in metres. Seen with Qwen3-8B, "bracket, mm": "width": 60,
+    "depth": 180, a 180 m arm. Read a call as mm when its sizes are big numbers (largest 20 or
+    more, none under 1: a 25 m floor 0.2 m thick is metres) on a scene that isn't drawn in big
+    numbers, or all 2 or more and
+    50 times the biggest thing already drawn (a 10 mm hole in a 0.18 m arm). Positions, offsets,
+    gaps and steps over 1 go with them; under 1 they were metres already.
+    """
+    objs = [o for o in objs if isinstance(o, dict)]
+    vals = [v for o in objs for v in _sizes(o, shape_of(o))]
+    have = [v for o in existing for v in _sizes(o, o.get("shape"))]
+    if not vals or (have and max(have) >= 20):
+        return []
+    big = max(vals) >= 20 and min(vals) >= 1
+    beside = bool(have) and min(vals) >= 2 and max(vals) >= 50 * max(have)
+    if not (big or beside):
+        return []
+
+    def mm(v: Any) -> Any:
+        if _num(v):
+            return round(v / 1000, 6)
+        return [mm(x) for x in v] if isinstance(v, list) else v
+
+    def far(v: Any) -> bool:
+        flat = v if isinstance(v, list) else [v]
+        flat = [x for y in flat for x in (y if isinstance(y, list) else [y])]
+        return any(_num(x) and abs(x) > 1 for x in flat)
+
+    def scale(o: dict[str, Any], shape: Any) -> None:
+        p = o.get("params")
+        if isinstance(p, dict) and shape not in _MM_SELF:
+            sd = get_shape(str(shape or "").lower())
+            keys = _length_keys(shape)
+            for k, v in list(p.items()):
+                if k in keys and _num(v):
+                    p[k] = mm(v)
+                elif sd and (sd.params.get(k) or {}).get("type") == "array" and far(v):
+                    p[k] = mm(v)  # outline points, paths, profiles
+        if far(o.get("position")):
+            o["position"] = mm(o["position"])
+        for key, fields in (("placement", ("offset", "gap")), ("pattern", ("step", "spacing", "radius", "gap"))):
+            d = o.get(key)
+            if isinstance(d, dict):
+                for f in fields:
+                    if far(d.get(f)):
+                        d[f] = mm(d[f])
+
+    for o in objs:
+        scale(o, shape_of(o))
+        for c in o.get("cuts") or []:
+            if isinstance(c, dict):
+                scale(c, c.get("shape"))
+    top = max(vals)
+    return [f"Read the sizes as millimetres ({top:g} = {top / 1000:g} m): the scene is in metres."]
+
+
+def _follow_plan(new: list[Any], plan: str | None, taken: set[str]) -> list[str]:
+    """
+    What a small model drops between the plan and its call. Live with Qwen3-4B (bracket, ten-line
+    plan): no ids at all while placing against the plan's ("relative_to": "bracket_plate"), so
+    nine of ten were refused; and "gap": 0.1 on every placement, from the hint's example, where
+    the plan gave none. Objects without an id take the id of the plan line at their place in the
+    call when the shapes agree; a gap the plan line doesn't give is left out.
+    """
+    rows = plan_rows(plan)
+    if not rows:
+        return []
+    notes: list[str] = []
+    named, fixed = [], []
+    for obj, (pid, shape, _, where) in zip(new, rows):
+        if not isinstance(obj, dict):
+            continue
+        same = {"shape": shape}
+        intent.normalize_shape(same)
+        pid = _clean_id(pid)
+        if not obj.get("id") and pid and pid not in taken and str(obj.get("shape", "")).lower() == str(same["shape"]).lower():
+            obj["id"] = pid
+            taken.add(pid)
+            named.append(pid)
+        pl = obj.get("placement")
+        planned = where_to_placement(where) if obj.get("id") == pid else None
+        unref = isinstance(pl, dict) and not (pl.get("relative_to") or pl.get("between"))
+        if obj.get("id") == pid and not planned and unref:
+            obj.pop("placement")  # "on the ground at x, z": its position says where
+            continue
+        if planned and (unref or not isinstance(pl, dict)):
+            # Qwen3-8B (live, a twelve-line bracket plan): every placement sent as {"side": "top", "align":
+            # "right"} with no object, so all were dropped and the parts stood at made-up positions.
+            obj["placement"] = planned
+            obj.pop("position", None)
+            fixed.append(pid)
+            continue
+        if obj.get("id") == pid and isinstance(pl, dict) and pl.get("gap") and "gap" not in where.lower():
+            pl.pop("gap")
+            notes.append(f"Left out the gap on '{pid}': the plan puts it right against "
+                         f"'{pl.get('relative_to') or 'its neighbour'}'.")
+    if named:
+        notes.insert(0, f"Named the objects after the plan: {', '.join(repr(n) for n in named)}.")
+    if fixed:
+        notes.append(f"Placed {', '.join(repr(f) for f in fixed)} as the plan says (their placements named no object).")
+    return notes
+
+
+_PLAN_MERGE = re.compile(r"^\s*after\s*:.*\b(merge|fuse|combine|weld|one solid)", re.IGNORECASE | re.MULTILINE)
+
+
+def _merge_as_planned(new: list[Any], plan: str | None, existing: list[dict[str, Any]], taken: set[str]) -> list[str]:
+    """
+    The plan's "after: merge everything into one solid", done with the drawing: live with Qwen3-4B
+    and Qwen3-8B at 4k the first call fills the context, so the merge step never came. The call's
+    one group becomes the merged group; with none, a merged group "part" takes everything.
+    """
+    if not _PLAN_MERGE.search(plan or "") or any(o.get("shape") == "group" and o.get("merge") for o in existing):
+        return []
+    objs = [o for o in new if isinstance(o, dict)]
+    if any(str(o.get("shape", "")).lower() == "group" and o.get("merge") for o in objs):
+        return []
+    # "merge everything into one smooth solid" (a topology-optimised / organic request): blended, not creased
+    line = _PLAN_MERGE.search(plan)
+    smooth = ({"params": {"smooth": True}} if _SMOOTH_WORDS.search(plan[line.start():].split("\n", 1)[0].strip())
+              else {})
+    groups = [o for o in objs if str(o.get("shape", "")).lower() == "group"]
+    if len(groups) == 1:
+        groups[0]["merge"] = True
+        if smooth:
+            groups[0]["params"] = {**(groups[0].get("params") or {}), "smooth": True}
+        return [f"Made group '{groups[0].get('id')}' one solid, as the plan says."]
+    if groups:
+        return []
+    gid, n = "part", 1
+    while gid in taken:
+        n += 1
+        gid = f"part{n}"
+    taken.add(gid)
+    new.insert(0, {"id": gid, "shape": "group", "merge": True, **smooth})
+    # "after: merge body cabin into one solid" (a car, Qwen3-8B live): only those; everything merged took the
+    # wheels and lamps in too, and the loose wheels made it "3 separate bodies".
+    words = set(re.findall(r"\w+", plan[line.start():].split("\n", 1)[0].lower()))
+    parts = [o for o in objs if o.get("id") and str(o.get("id")).lower() != gid and str(o.get("shape", "")).lower() != "group"]
+    named = [o for o in parts if _clean_id(o.get("id")).lower() in words and not o.get("parent")]
+    if len(named) >= 2 and len(named) < len(parts):
+        for o in named:
+            o["parent"] = gid
+        return [f"Merged {', '.join(repr(_clean_id(o['id'])) for o in named)} into one solid '{gid}', as the plan says; "
+                f"the rest stay separate parts."]
+    return [f"Merged the drawing into one solid '{gid}', as the plan says."]
+
+
+_SMOOTH_WORDS = re.compile(r"smooth|organic|topolog|fillet|blend", re.IGNORECASE)
+
+
+def _smooth_radii(objects: list[dict[str, Any]]) -> list[str]:
+    """
+    "smooth": true on a group (from a plan's "merge everything into one smooth solid", or the model's own):
+    fillets as wide as its parts' typical thinnest size, the median, so a 5 mm plate among 20 mm bars
+    doesn't decide it. Smooth only means something merged, so the group is merged too.
+    """
+    notes = []
+    for g in objects:
+        p = g.get("params") if isinstance(g.get("params"), dict) else {}
+        if g.get("shape") != "group" or "smooth" not in p or (_num(p["smooth"]) and p["smooth"] > 0):
+            continue
+        if p["smooth"] in (False, 0, None):
+            p.pop("smooth")
+            continue
+        kids, frontier = [], [g["id"]]
+        while frontier:
+            node = frontier.pop()
+            found = [o for o in objects if o.get("parent") == node]
+            kids += found
+            frontier += [o["id"] for o in found]
+        sizes = []
+        for o in kids:
+            sd = get_shape(str(o.get("shape")))
+            if o.get("shape") in ("box", "cylinder", "sphere") and sd is not None:  # a web's thickness isn't a bar's
+                try:
+                    sizes.append(organic.thinnest(o["shape"], sd.validate(dict(o.get("params") or {}))))
+                except (ToolArgumentError, KeyError, TypeError, ValueError):
+                    continue
+        if not sizes:
+            p.pop("smooth")
+            continue
+        p["smooth"] = round(float(np.median(sizes)), 4)
+        g["merge"] = True
+        notes.append(f"Blended '{g['id']}' into one smooth solid: fillets {p['smooth'] * 1000:.0f} mm wide where its "
+                     f"parts meet (\"smooth\" on '{g['id']}' sets the width).")
+    return notes
+
+
+def _end_of_a_block(objs: list[dict[str, Any]]) -> list[str]:
+    """
+    Side "end" against something with no open end (a box arm: Qwen3-4B, lugs "at the end of arm"):
+    the far end along its long way, right (+X) or front (+Z).
+    """
+    by_id = {o.get("id"): o for o in objs}
+    notes = []
+    for o in objs:
+        pl = o.get("placement")
+        ref = by_id.get(pl.get("relative_to")) if isinstance(pl, dict) and pl.get("side") == "end" else None
+        if ref is None or ref.get("shape") in PORTED:
+            continue
+        p = ref.get("params") if isinstance(ref.get("params"), dict) else {}
+        w, d = p.get("width", p.get("length", 0)), p.get("depth", 0)
+        pl["side"] = "front" if _num(d) and _num(w) and d > w else "right"
+        notes.append(f"Put '{o['id']}' {pl['side']} of '{ref['id']}' ('{ref['id']}' has no open end to join).")
+    return notes
+
+
+def _single_pattern(obj: dict[str, Any]) -> None:
+    """A pattern of one copy is no pattern (Qwen3-8B put "count": 1 on every part of a bracket)."""
+    for o in [obj] + [c for c in obj.get("cuts") or [] if isinstance(c, dict)]:
+        pat = o.get("pattern")
+        if isinstance(pat, dict) and pat.get("count") == 1 and pat.get("rows", 1) == 1:
+            o.pop("pattern")
+
+
 # ---------------------------------------------------------------------------
 # handlers
 # ---------------------------------------------------------------------------
@@ -171,12 +416,19 @@ async def add_objects(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     # what is there to move it ("put the vase on the table") and then fumble the id error.
     added, updated, unchanged, edit_warnings = [], [], [], []
     word_notes: list[str] = []
-    for raw in new:
-        obj = copy.deepcopy(raw)
+    new = copy.deepcopy(new)
+    for obj in new:
         if isinstance(obj, dict):
             note = intent.removal_to_hole(obj) or intent.normalize_shape(obj)
             if note:
                 word_notes.append(note)
+            _single_pattern(obj)
+    word_notes += _follow_plan(new, ctx.plan, taken)
+    word_notes += _merge_as_planned(new, ctx.plan, existing, taken)
+    relisted = {_clean_id(o.get("id")) for o in new if isinstance(o, dict)}
+    word_notes += _millimetres(new, [o for o in existing if o["id"] not in relisted],
+                               lambda o: str(o.get("shape") or by_id.get(_clean_id(o.get("id")), {}).get("shape") or "").lower())
+    for obj in new:
         oid = _clean_id(obj.get("id"))
         if oid in by_id:
             if obj.get("shape") and str(obj["shape"]).lower() != by_id[oid].get("shape"):
@@ -229,13 +481,16 @@ async def add_objects(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
             # Qwen3-8B placed an L bracket relative to itself; refusing it dropped the screws on it too.
             obj.pop("placement")
             word_notes.append(f"Left out '{obj['id']}''s placement: it was relative to itself.")
+    word_notes += _end_of_a_block(existing + added)
     wrap_notes = word_notes + await _holes_to_cuts(added, existing, updated)
     for obj in added:
         obj.pop("_hole", None)
-    wrap_notes += _fit_parts(added, existing) + _handles_from_cuts(added, taken) + _wrap_merged_shapes(added, taken)
+        obj.pop("_pocket", None)
+    wrap_notes += (_fit_parts(added, existing) + _handles_from_cuts(added, taken)
+                   + _wrap_merged_shapes(added, taken, existing, [by_id[u] for u in updated]))
     changed = added + [by_id[u] for u in updated]
     notes = wrap_notes + (_chain_references(added) + _join_runs(added, edit_warnings) + _resolve_references(changed, existing + added) + _adopt_orphans(added, existing)
-             + _fill_merge_groups(added, existing))
+             + _fill_merge_groups(added, existing) + _smooth_radii(existing + added))
     if updated:
         notes.insert(0, f"{', '.join(repr(u) for u in updated)} {'was' if len(updated) == 1 else 'were'} "
                         f"already there, so {'it was' if len(updated) == 1 else 'they were'} updated "
@@ -334,14 +589,36 @@ async def _holes_to_cuts(added: list[dict[str, Any]], existing: list[dict[str, A
     open_ended = {o["id"] for o in holes if any(k not in (o.get("params") or {}) for k in THROUGH.get(o["shape"], ()))}
 
     def stand_in(o: dict[str, Any]) -> dict[str, Any]:
-        out = {k: v for k, v in o.items() if k not in ("cuts", "merge")}
+        out = {k: v for k, v in o.items() if k not in ("cuts", "merge") and not k.startswith("_")}
         out["params"] = {**{k: 0.01 for k in THROUGH.get(o["shape"], ())}, **(o.get("params") or {})}
         return out
 
-    trial = [stand_in(o) if o["id"] in hole_ids else o for o in existing + added]
-    try:
-        scene = await asyncio.to_thread(compile_scene, trial)
-    except SceneError:
+    def unflagged(o: dict[str, Any]) -> dict[str, Any]:
+        # "merge" on a part is moved onto a group later; here it only fails the trial compile.
+        if o.get("merge") and str(o.get("shape", "")).lower() != "group":
+            return {k: v for k, v in o.items() if k != "merge"}
+        return o
+
+    trial = [stand_in(o) if o["id"] in hole_ids else unflagged(o) for o in existing + added]
+    scene = None
+    for _ in range(3):
+        try:
+            scene = await asyncio.to_thread(compile_scene, trial)
+            break
+        except SceneError as exc:
+            # One broken part (Qwen3-4B: a beam given a depth) must not keep every hole a solid: lay
+            # out the rest without it and what hangs on it (_drop_broken reports it).
+            bad = {m.group(1) for e in exc.errors if (m := _REF_ID.match(e))} - hole_ids
+            if not bad:
+                break
+            bad = _descendants(bad, trial)
+            hangs = True
+            while hangs:
+                more = {o["id"] for o in trial if o["id"] not in bad and _references(o) & bad}
+                bad |= more
+                hangs = bool(more)
+            trial = [o for o in trial if o["id"] not in bad]
+    if scene is None:
         return []  # can't tell where things are: the errors and warnings will speak about it
     notes: list[str] = []
     every = {o["id"]: o for o in existing + added}
@@ -350,7 +627,9 @@ async def _holes_to_cuts(added: list[dict[str, Any]], existing: list[dict[str, A
         if co is None or co.built is None or any(vec3(hole.get("rotation"))):
             continue
         hlo, hhi = co.bbox
-        best, best_overlap = None, 0.0
+        # A touch is no overlap (a hole "right of lug1" meets its face to rounding): it then goes in
+        # the middle of what it names, not half outside on the face.
+        best, best_overlap = None, 1e-3 * float(np.prod(hhi - hlo))
         for oid, other in scene.objects.items():
             if oid in hole_ids or other.built is None or len(other.instances) != 1:
                 continue
@@ -379,9 +658,57 @@ async def _holes_to_cuts(added: list[dict[str, Any]], existing: list[dict[str, A
             if size and size in params:
                 params.pop(size)
                 through = True
-        host["cuts"] = list(host.get("cuts") or []) + [
-            {"shape": hole["shape"], "params": params, "position": [round(float(x), 4) for x in local[:3]]}]
+        cut = {"shape": hole["shape"], "params": params, "position": [round(float(x), 4) for x in local[:3]]}
+        if 1 not in spans and hhi[1] >= ohi[1] - 1e-6 and hlo[1] > olo[1] + 1e-6:
+            cut["side"] = "top"  # a pocket down from the top: it opens there on purpose
+        elif 2 not in spans and _sunk(hole):
+            if hhi[2] >= ohi[2] - 1e-6 and hlo[2] > olo[2] + 1e-6:
+                cut["side"] = "front"  # sunk into the front face
+            elif hlo[2] <= olo[2] + 1e-6 and hhi[2] < ohi[2] - 1e-6:
+                cut["side"] = "back"
+        axial = _along_axis(hole, host, params)
+        crosswise = None if axial else _through_the_thickness(hole, params, olo, ohi, hlo, hhi)
+        if axial:
+            cut, spans, through = axial, [], True
+        elif crosswise:
+            centre, rotation, word = crosswise
+            cut = {"shape": "cylinder", "params": {k: v for k, v in params.items() if k != "height"},
+                   "position": [round(float(x), 4) for x in (np.linalg.inv(host_co.instances[0]) @ np.append(centre, 1.0))[:3]],
+                   "rotation": rotation}
+            spans, through = [], True
+            notes.append(f"Turned '{hole['id']}' to go {word} through '{best}', its thin way: straight down it "
+                         f"would have cut '{best}' in two.")
+        elif hole.get("shape") == "cylinder" and _num(params.get("radius")) and 1 in spans and len(spans) < 3:
+            # Qwen3-8B (live): "a 20 diameter cut-out through the lobe", a 20 deep block: no thinner way to turn
+            # it, and the lobe came out in two pieces. Keep a wall each side.
+            room = float(min(ohi[0] - olo[0], ohi[2] - olo[2]))
+            if 2 * params["radius"] >= room - 1e-9:
+                was = 2 * params["radius"]
+                params["radius"] = round(0.3 * room, 6)
+                notes.append(f"Made '{hole['id']}' {0.6 * room:.3g} m across instead of {was:.3g}: as wide as "
+                             f"'{best}' it would have cut it in two.")
+        eye = _eye(host, hole, params, cut["position"])
+        if eye:
+            centre, radius = eye
+            cut = {"shape": "cylinder", "params": {**{k: v for k, v in params.items() if k != "height"},
+                                                   "radius": radius},
+                   "position": centre, "rotation": [90, 0, 0]}
+            spans, through = [], True
+            notes.append(f"Put '{hole['id']}' through the round eye of '{best}', front to back, centred in it.")
         added.remove(hole)
+        if len(spans) == 3:
+            # Qwen3-4B (live): "a 10 hole through both lugs" planned as radius 0.025 in 10 mm lugs; the cut took
+            # all of each lug and the lugs were refused. Keep the part, leave out the hole, say what fits.
+            fits = float(min(ohi[0] - olo[0], ohi[2] - olo[2]))  # holes here are unrotated: through along Y
+            notes.append(f"Left out '{hole['id']}': it is bigger than '{best}' and would remove all of it. A hole "
+                         f"that fits is under {fits:.3g} m across (radius = half the diameter).")
+            continue
+        if cut in (host.get("cuts") or []):
+            # Qwen3-4B put "hole1" and "hole2" on the same spot: the same cut twice refused the whole arm.
+            notes.append(f"Left out '{hole['id']}': '{best}' already has that same hole there. If it was meant "
+                         f"for another part, add it as a cut of that part.")
+            continue
+        host["cuts"] = list(host.get("cuts") or []) + [cut]
         if any(o is host for o in existing) and best not in updated:
             updated.append(best)
         notes.append(f"Made '{hole['id']}' a hole in '{best}'{' (right through)' if through else ''} instead of a "
@@ -389,12 +716,108 @@ async def _holes_to_cuts(added: list[dict[str, Any]], existing: list[dict[str, A
     return notes
 
 
+def _along_axis(hole: dict[str, Any], host: dict[str, Any], params: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    A round hole in a round part (a wheel's hub hole, a washer's bore) goes along the part's own axis, through
+    its middle. Qwen3-8B (live, a car): "hole | cylinder | radius 20 height 30 | in back_right_wheel", the wheel
+    turned to face out; judged by the world box, the hole was turned "its thin way" in the wheel's own frame,
+    across its diameter, and every wheel came out in two halves.
+    """
+    hp = host.get("params") or {}
+    if host.get("shape") != "cylinder" or hole.get("shape") != "cylinder" or not _num(params.get("radius")):
+        return None
+    hr = hp.get("radius") if _num(hp.get("radius")) else None
+    if hr is None or not _num(hp.get("height")) or params["radius"] >= hr:
+        return None
+    return {"shape": "cylinder", "params": {"radius": round(min(float(params["radius"]), 0.6 * hr), 6)},
+            "position": [0.0, round(float(hp["height"]) / 2, 6), 0.0]}
+
+
+def _through_the_thickness(hole: dict[str, Any], params: dict[str, Any], olo: np.ndarray, ohi: np.ndarray,
+                           hlo: np.ndarray, hhi: np.ndarray) -> tuple[np.ndarray, list[int], str] | None:
+    """
+    A round hole that straight down would cut its part in two, in a part thin the other way: it goes
+    through the thin way. Qwen3-8B (live): "a 10 diameter hole through both lugs", 10 mm thick lugs
+    25 tall, drilled top to bottom; each lug came out in two pieces. Returns (centre, rotation, word).
+    """
+    if hole.get("shape") != "cylinder" or not _num(params.get("radius")):
+        return None
+    d, size = 2 * params["radius"], ohi - olo
+    thin = int(np.argmin(size))
+    across = [a for a in range(3) if a != thin]
+    if thin == 1 or d < min(size[0], size[2]) - 1e-9 or d >= min(size[a] for a in across):
+        return None
+    centre = (hlo + hhi) / 2
+    centre[thin] = (olo[thin] + ohi[thin]) / 2
+    for a in across:  # keep the hole inside the part
+        centre[a] = float(np.clip(centre[a], olo[a] + d / 2, ohi[a] - d / 2))
+    return (centre, [90, 0, 0], "front to back") if thin == 2 else (centre, [0, 0, 90], "left to right")
+
+
+def _eye(host: dict[str, Any], hole: dict[str, Any], params: dict[str, Any],
+         at: list[float]) -> tuple[list[float], float] | None:
+    """
+    A round hole in the half of a box toward its rounded end (a clevis lug's eye) is the eye: centred in the
+    round end, front to back, with a wall round it. A pin hole "15 from the right end" of a lug whose end
+    is a 25 mm half-disc otherwise came out off-centre and drilled top to bottom. Returns (centre, radius).
+    """
+    p = host.get("params") or {}
+    if host.get("shape") != "box" or p.get("rounded") not in ("right", "left", "both") or hole.get("shape") != "cylinder":
+        return None
+    if not all(_num(p.get(k)) for k in ("width", "height")) or not _num(params.get("radius")):
+        return None
+    eyes = box_eyes(p)
+    _, cx, cy, r = min(eyes, key=lambda e: abs(at[0] - e[1]))
+    if cx * at[0] < -1e-9:
+        return None  # in the half away from the eyes: an ordinary hole
+    return [round(cx, 6), round(cy, 6), 0.0], round(min(float(params["radius"]), 0.6 * r), 6)
+
+
+def _is_hole(obj: dict[str, Any], change: dict[str, Any], holes: set[str]) -> bool:
+    shape = change.get("shape") or obj.get("shape")
+    return shape in CUTTERS and (obj["id"] in holes or bool(
+        _OPENING_WORDS.search(f"{obj['id']} {change.get('label') or obj.get('label') or ''}")))
+
+
+async def _holes_in_place(objects: list[dict[str, Any]], touched: list[str],
+                          holes: set[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """
+    An edited object that is a hole drawn as a solid ("hole1", a cylinder, moved next to the arm
+    it was meant to go through: Qwen3-8B followed a warning that told it to) becomes a cut of the
+    object it names or overlaps, as on an add. Not when anything hangs on it or is placed by it.
+    """
+    used = set().union(*(_references(o) for o in objects)) if objects else set()
+    cands = [o for o in objects if o["id"] in touched and o["id"] not in used and not o.get("pattern")
+             and _is_hole(o, {}, holes)]
+    if not cands:
+        return objects, []
+    for o in cands:
+        if o["id"] in holes:
+            o["_hole"] = True
+    rest = [o for o in objects if not any(o is c for c in cands)]
+    pool, hosts = list(cands), []
+    notes = await _holes_to_cuts(pool, rest, hosts)
+    for o in pool:
+        o.pop("_hole", None)
+    gone = {o["id"] for o in cands} - {o["id"] for o in pool}
+    touched[:] = [t for t in touched if t not in gone] + [h for h in hosts if h not in touched]
+    return [o for o in objects if o["id"] not in gone], notes
+
+
+def _sunk(hole: dict[str, Any]) -> bool:
+    """A pocket, recess or groove: sunk into the face it is on by its depth, not cut right through."""
+    return bool(hole.get("_pocket") or re.search(r"pocket|recess|groove", str(hole.get("id", "")), re.IGNORECASE))
+
+
 def _named_host(hole: dict[str, Any], scene: CompiledScene) -> str | None:
     """The object a hole names as its place (placement.relative_to, or its parent), if it has a mesh."""
     pl = hole.get("placement") if isinstance(hole.get("placement"), dict) else {}
-    for ref in (pl.get("relative_to"), hole.get("parent")):
-        co = scene.objects.get(ref) if isinstance(ref, str) else None
-        if co is not None and co.built is not None and len(co.instances) == 1:
+    # Its own name: "hole_in_hub", "hub_hole", "hole_lug1" (Qwen3-8B put "hole_in_hub" over the lobe).
+    words = [w for w in str(hole.get("id", "")).split("_")
+             if w.lower() not in {"hole", "in", "through", "cut", "cutout", "bore", "slot", "pocket", "of", "the"}]
+    for ref in (pl.get("relative_to"), "_".join(words), hole.get("parent")):
+        co = scene.objects.get(ref) if isinstance(ref, str) and ref else None
+        if co is not None and co.built is not None and len(co.instances) == 1 and ref != hole.get("id"):
             return ref
     return None
 
@@ -413,9 +836,18 @@ def _hole_in(hole: dict[str, Any], host: CompiledObject, size: np.ndarray) -> tu
         if a != across:
             centre[a] += off[a]
     lo, hi = centre - size / 2, centre + size / 2
-    if not (hole.get("params") or {}).get("height") or across == 2:
+    if across == 2 and _sunk(hole):
+        # "a pocket in the front of the arm": sunk into that face by its depth, not a slot right through
+        if pl.get("side") == "front":
+            hi[2] = ohi[2] + 1e-4
+            lo[2] = hi[2] - size[2]
+        else:
+            lo[2] = olo[2] - 1e-4
+            hi[2] = lo[2] + size[2]
+    elif not (hole.get("params") or {}).get("height") or across == 2:
         lo[across], hi[across] = olo[across], ohi[across]  # right through
-    elif pl.get("side") == "top":
+    elif pl.get("side") == "top" or _sunk(hole):
+        # (a "pocket" placed anywhere else was a closed void in the middle of the part)
         hi[1] = ohi[1] + 1e-4  # a pocket down from the top
         lo[1] = hi[1] - size[1]
     return lo, hi
@@ -784,15 +1216,32 @@ def _handles_from_cuts(added: list[dict[str, Any]], taken: set[str]) -> list[str
     return notes
 
 
-def _wrap_merged_shapes(added: list[dict[str, Any]], taken: set[str]) -> list[str]:
+def _wrap_merged_shapes(added: list[dict[str, Any]], taken: set[str], existing: list[dict[str, Any]] = (),
+                        relisted: list[dict[str, Any]] = ()) -> list[str]:
     """
     "merge": true on a shape (not a group) means "this and its parts are one solid". Seen with
     Qwen3-8B: a bowl with merge and two handles parented to it, all rejected. Put the shape in a new
-    merged group; its parts come along, since they hang off it.
+    merged group; its parts come along, since they hang off it. Inside a merged group already
+    (Qwen3-8B flagged every part of a merged bracket) it is one solid with the rest: nothing to do.
+    A merged group the call lists again (it was there already) is the one the flagged parts go in.
     """
     notes: list[str] = []
+    every = {o["id"]: o for o in [*existing, *added]}
+
+    def in_merged(o: dict[str, Any]) -> bool:
+        seen, pid = set(), o.get("parent")
+        while isinstance(pid, str) and pid in every and pid not in seen:
+            if every[pid].get("merge"):
+                return True
+            seen.add(pid)
+            pid = every[pid].get("parent")
+        return False
+
+    for o in added:
+        if o.get("merge") and str(o.get("shape", "")).lower() != "group" and in_merged(o):
+            o.pop("merge")
     flagged = [o for o in added if o.get("merge") and str(o.get("shape", "")).lower() != "group" and not o.get("parent")]
-    merged_groups = [o for o in added if str(o.get("shape", "")).lower() == "group" and o.get("merge")]
+    merged_groups = [o for o in [*added, *relisted] if str(o.get("shape", "")).lower() == "group" and o.get("merge")]
     if len(flagged) > 1 or (flagged and merged_groups):
         # "Make everything one solid part" sent as "merge": true on each new part (Qwen3-8B, a casting's
         # sprue well, sprue and pouring cup): one merged group of all of it, and of what is drawn.
@@ -806,7 +1255,8 @@ def _wrap_merged_shapes(added: list[dict[str, Any]], taken: set[str]) -> list[st
             taken.add(gid)
             group = {"id": gid, "shape": "group", "merge": True}
             added.insert(added.index(flagged[0]), group)
-        group["_fill"] = True
+        if any(g is group for g in added):
+            group["_fill"] = True
         for obj in flagged:
             obj.pop("merge")
             obj["parent"] = group["id"]
@@ -959,6 +1409,20 @@ async def update_objects(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
     unchanged: list[str] = []
     edit_warnings: list[str] = []
     merge_notes: list[str] = []
+    holes: set[str] = set()
+    updates = copy.deepcopy(updates)
+    for change in updates:
+        if isinstance(change, dict):
+            # "shape": "cut" is refused as a shape; on an add it is read as a hole, the same here.
+            note = (intent.removal_to_hole(change) or intent.normalize_shape(change)) if change.get("shape") else None
+            if note:
+                merge_notes.append(note)
+            if change.pop("_hole", False):
+                holes.add(change.get("id"))
+            _single_pattern(change)
+    ids = {c.get("id") for c in updates if isinstance(c, dict)}
+    merge_notes += _millimetres(updates, [o for o in objects if o["id"] not in ids],
+                                lambda c: str(c.get("shape") or by_id.get(c.get("id"), {}).get("shape") or "").lower())
     for i, change in enumerate(updates):
         oid = change.get("id")
         if oid not in by_id:
@@ -966,6 +1430,14 @@ async def update_objects(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
             # Seen with Qwen3-8B: after an add was refused, it "fixed" the refused objects by updating them.
             raise ToolError(f"updates[{i}]: no object with id '{oid}' (existing ids: {known}). If it was in a call "
                             f"that was refused, it was never added: add it with scene_add_objects.")
+        if (change.get("merge") is False and by_id[oid].get("shape") == "group" and by_id[oid].get("merge")
+                and _PLAN_MERGE.search(ctx.plan or "")):
+            # Qwen3-8B (live): told the merged bracket came out in 3 bodies, it un-merged it instead of joining them.
+            change = {k: v for k, v in change.items() if k != "merge"}
+            merge_notes.append(f"Kept '{oid}' one solid: the user asked for one. Make the loose parts touch instead.")
+            if len(change) == 1:
+                touched.append(oid)
+                continue
         if "merge" in change and by_id[oid].get("shape") != "group":
             # "merge" on a single object can only mean "make it all one solid".
             change = {k: v for k, v in change.items() if k != "merge"}
@@ -975,9 +1447,16 @@ async def update_objects(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
                 continue
         change, dropped = _without_example_cuts(change, by_id[oid])
         merge_notes += dropped
+        if _is_hole(by_id[oid], change, holes) and change.get("cuts"):
+            # Qwen3-8B cut a "hole1" cylinder out of itself ("the cuts remove the whole object"): it
+            # is the hole, made a cut of what it goes into below.
+            change = {k: v for k, v in change.items() if k != "cuts"}
         _edit(by_id[oid], change, unchanged, edit_warnings)
         touched.append(oid)
 
+    objects, hole_notes = await _holes_in_place(objects, touched, holes)
+    merge_notes += hole_notes + _smooth_radii(objects)
+    unchanged = [u for u in unchanged if any(o["id"] == u for o in objects)]
     compiled, notes = await _compile_and_repair(objects)
     notes = merge_notes + notes
     version = store.save_scene(conv, objects)
@@ -1187,8 +1666,15 @@ def _round2(v: np.ndarray) -> list[float]:
 # definitions
 # ---------------------------------------------------------------------------
 
-def shape_catalogue() -> str:
-    return "\n".join(f"- {s.signature()}" + (f": {s.description}" if s.description else "") for s in all_shapes())
+ADD_INTRO = "Add objects to the 3D scene, a whole request in one call. Sizes in metres. Shapes (? = optional):\n"
+
+
+def shape_catalogue(names: set[str] | None = None) -> str:
+    """Every shape with its params; with `names`, only those in full and the rest by name."""
+    full = [s for s in all_shapes() if names is None or s.name in names]
+    out = "\n".join(f"- {s.signature()}" + (f": {s.description}" if s.description else "") for s in full)
+    rest = [s.name for s in all_shapes() if names is not None and s.name not in names]
+    return out + (f"\nAlso: {', '.join(rest)}." if rest else "")
 
 
 def build_tools() -> list[Tool]:
@@ -1201,10 +1687,7 @@ def build_tools() -> list[Tool]:
             name="scene_add_objects",
             title="Draw in the 3D scene",
             kind="write",
-            description=(
-                "Add objects to the 3D scene, a whole request in one call. Sizes in metres. "
-                "Shapes (? = optional):\n" + shape_catalogue()
-            ),
+            description=ADD_INTRO + shape_catalogue(),
             parameters={
                 "type": "object",
                 "properties": {

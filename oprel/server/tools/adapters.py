@@ -59,7 +59,11 @@ class AssistantTurn:
                 {
                     "id": c.id,
                     "type": "function",
-                    "function": {"name": c.name, "arguments": c.raw_arguments or json.dumps(c.arguments)},
+                    # Broken JSON is never sent back: llama-server parses the history's tool calls and
+                    # failed the whole next turn on it (Qwen3-4B, a call cut off mid-string). The tool
+                    # result already tells the model what was wrong.
+                    "function": {"name": c.name, "arguments": json.dumps(c.arguments) if c.parse_error
+                                 else c.raw_arguments or json.dumps(c.arguments)},
                 }
                 for c in self.tool_calls
             ]
@@ -246,6 +250,11 @@ class OpenAICompatibleAdapter:
 
         if resp.status_code != 200:
             detail = resp.text[:500]
+            if tools and "parse tool call arguments" in detail.lower():
+                raise ModelAdapterError(
+                    f"{self.label} wrote a tool call that is not valid JSON (small models do this on very long "
+                    f"calls). Ask again with fewer parts at a time, or use a larger model. Details: {redact(detail)}"
+                )
             if tools and resp.status_code in (400, 422, 500) and "tool" in detail.lower():
                 raise ModelAdapterError(
                     f"{self.label} rejected the tool definitions. This model may not support tool calling. "

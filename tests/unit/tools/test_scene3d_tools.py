@@ -1306,12 +1306,7 @@ def test_long_request_is_planned_first_then_drawn_from_the_plan(client, token, m
             "3. cup | cone | radius 0.015 radius_top 0.05 height 0.1 | on top of sprue")
     model = ScriptedModel([
         AssistantTurn(content=plan),
-        AssistantTurn(content="", tool_calls=[_call("scene_add_objects", objects=[
-            {"id": "well", "shape": "box", "params": {"width": 0.04, "depth": 0.04, "height": 0.02}},
-            {"id": "sprue", "shape": "cylinder", "params": {"radius_bottom": 0.01, "radius_top": 0.015, "height": 0.25},
-             "placement": {"relative_to": "well", "side": "top"}},
-            {"id": "cup", "shape": "cone", "params": {"radius": 0.015, "radius_top": 0.05, "height": 0.1},
-             "placement": {"relative_to": "sprue", "side": "top"}}])]),
+        # the engine draws the plan; the model only sees the result and replies
         AssistantTurn(content="Drew the sprue well, sprue and pouring cup."),
     ])
     monkeypatch.setattr(loop, "resolve_adapter", lambda name: model)
@@ -1326,7 +1321,8 @@ def test_long_request_is_planned_first_then_drawn_from_the_plan(client, token, m
     planning, drawing = model.seen[0], model.seen[1]
     assert planning["tools"] == []  # room to reason: no tool definitions
     assert "write only the plan" in planning["messages"][0]["content"]
-    assert drawing["messages"][-1]["content"].endswith("Plan (draw exactly this):\n" + plan)
+    request = next(m["content"] for m in drawing["messages"] if m["role"] == "user")
+    assert ("Plan (draw exactly this):\n" + plan + "\n\nThe plan is drawn already") in request
     assert "Example, " not in drawing["messages"][0]["content"]  # the planned hint, without the examples
     (result,) = _results(events)
     objs = {o["id"]: o for o in result["data"]["objects"]}
@@ -1360,6 +1356,12 @@ def test_placement_naming_no_object_verbatim_is_left_out(client, token, monkeypa
      "on top. Make everything one solid part.", True),
     ("Draw a table and a chair, then merge them into one solid", True),
     ("make it taller", False),
+    # verbatim from the user: no draw word, a list of parts; it went unplanned and came out piled up
+    ("Bracket, mm, one merged solid: an upright plate 80 tall 60 wide 5 thick on the left; a hub block 50x40x20 120 "
+     "to the right; two bars 20x15 joining the top and bottom of the plate to the hub; an arm 180 long 30 wide 20 "
+     "tall from the right side of the hub; two lugs 40 long 25 tall 10 thick with a 10 gap at the arm's end, with "
+     "a 10 hole through both; a 25 hole through the hub.", True),
+    ("What is the difference between a bolt, a screw, a stud and a rivet?", False),
 ])
 def test_which_requests_are_planned(text, planned):
     from oprel.integrations.scene3d import integration
@@ -1445,3 +1447,909 @@ def test_gap_given_with_a_position_on_the_face_verbatim_is_dropped(client, token
          "placement": {"relative_to": "casting_box", "side": "right", "toward": "front", "gap": 0.1}}])
     assert objs["ingate"]["min"][0] == pytest.approx(0.1)
     assert "gap" not in saved["ingate"]["placement"]
+
+# Verbatim from Qwen3-8B (live): "Bracket, mm, one merged solid: an upright plate 80 tall 60 wide 5 thick ...".
+BRACKET_PARTS = [("plate", {"width": 60, "height": 80, "depth": 5}), ("hub", {"width": 50, "height": 40, "depth": 20}),
+                 ("arm", {"width": 30, "height": 20, "depth": 180})]
+
+
+def test_sizes_in_millimetres_are_read_as_millimetres_verbatim(client, token, monkeypatch):
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "group", "id": "bracket", "merge": True}] + [
+        {"shape": "box", "id": i, "params": p, "merge": True, "position": [120, 0, 0] if i == "hub" else [0, 0, 0]}
+        for i, p in BRACKET_PARTS])
+    assert objs["arm"]["size"] == [0.03, 0.02, 0.18] and saved["hub"]["position"] == [0.12, 0, 0]
+    assert "Read the sizes as millimetres (180 = 0.18 m): the scene is in metres." in data["notes"]
+
+
+def test_sizes_in_metres_are_left_alone(client, token, monkeypatch):
+    data, objs, _ = _draw(client, token, monkeypatch, [
+        {"id": "floor", "shape": "box", "params": {"width": 25, "height": 0.2, "depth": 12}},
+        {"id": "post", "shape": "cylinder", "params": {"radius": 0.1, "height": 3}}])
+    assert objs["floor"]["size"] == [25.0, 0.2, 12.0] and not any("millimetres" in n for n in data.get("notes", []))
+
+
+def test_a_small_size_next_to_a_drawing_in_millimetres_is_millimetres(client, token, monkeypatch):
+    _draw(client, token, monkeypatch, [{"id": "arm", "shape": "box", "params": {"width": 0.03, "height": 0.02, "depth": 0.18}}])
+    data, objs, _ = _draw(client, token, monkeypatch, [
+        {"id": "pin", "shape": "cylinder", "params": {"radius": 5, "height": 10}, "position": [200, 0, 0]}])
+    assert objs["pin"]["size"] == [0.01, 0.01, 0.01]
+
+
+def test_relisted_merged_group_takes_the_parts_and_one_copy_patterns_are_dropped_verbatim(client, token, monkeypatch):
+    # First call: every part refused for missing sizes, the group kept; second call lists the group again.
+    _chat(client, token, monkeypatch, [AssistantTurn(content="", tool_calls=[_call("scene_add_objects", objects=[
+        {"shape": "group", "id": "bracket", "merge": True},
+        {"shape": "box", "id": "plate", "parent": "bracket", "merge": True,
+         "pattern": {"type": "linear", "count": 1, "step": [-0.5, 0, 0]}}])]), AssistantTurn(content="done")])
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "group", "id": "bracket", "merge": True}] + [
+        {"shape": "box", "id": i, "params": p, "merge": True,
+         "pattern": {"type": "linear", "count": 1, "step": [0.5, 0, 0]}} for i, p in BRACKET_PARTS])
+    assert {saved[i]["parent"] for i, _ in BRACKET_PARTS} == {"bracket"} and "part" not in saved
+    assert not any("pattern" in saved[i] or "merge" in saved[i] for i, _ in BRACKET_PARTS)
+
+
+def test_merge_on_parts_of_a_merged_group_makes_no_groups_of_one(client, token, monkeypatch):
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "group", "id": "bracket", "merge": True},
+        {"shape": "box", "id": "plate", "parent": "bracket", "merge": True, "params": {"width": 0.06, "height": 0.08, "depth": 0.005}},
+        {"shape": "box", "id": "arm", "parent": "bracket", "merge": True, "params": {"width": 0.03, "height": 0.02, "depth": 0.18}}])
+    assert set(saved) == {"bracket", "plate", "arm"} and saved["arm"]["parent"] == "bracket"
+
+
+def test_hole_drawn_with_merge_verbatim_is_cut_into_the_part(client, token, monkeypatch):
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "box", "id": "arm", "params": {"width": 30, "height": 20, "depth": 180}, "merge": True},
+        {"shape": "box", "id": "hub", "params": {"width": 50, "height": 40, "depth": 20}, "merge": True},
+        {"shape": "cylinder", "id": "hole1", "params": {"radius": 10, "height": 20}, "merge": True, "label": "Hole 1"}])
+    assert "hole1" not in saved and saved["arm"]["cuts"][0]["shape"] == "cylinder"
+
+
+def test_hole_updated_as_a_cut_verbatim_becomes_a_cut_of_what_it_names(client, token, monkeypatch):
+    _draw(client, token, monkeypatch, [
+        {"id": "arm", "shape": "box", "params": {"width": 0.03, "height": 0.02, "depth": 0.18}},
+        {"id": "hole2", "shape": "cylinder", "params": {"radius": 0.002, "height": 0.002}, "position": [1, 0, 0]}])
+    _, _, events, _ = _chat(client, token, monkeypatch, [
+        AssistantTurn(content="", tool_calls=[_call("scene_update_objects", updates=[
+            {"id": "hole2", "shape": "cut", "params": {"shape": "cylinder", "params": {"radius": 10, "height": 20}},
+             "placement": {"relative_to": "arm", "side": "left", "gap": 0.01},
+             "cuts": [{"shape": "cylinder", "params": {"radius": 10, "height": 20}}]}])]),
+        AssistantTurn(content="done")])
+    (result,) = _results(events)
+    assert result["ok"], result["data"]
+    saved = {o["id"]: o for o in client.get(f"/scene3d/{CONV}", headers={"X-Oprel-Token": token}).json()["objects"]}
+    assert "hole2" not in saved and saved["arm"]["cuts"][0]["params"]["radius"] == 0.01
+    assert "Made 'hole2' a hole in 'arm' (right through) instead of a separate solid." in result["data"]["notes"]
+
+
+def test_two_holes_on_the_same_spot_verbatim_keep_the_arm(client, token, monkeypatch):
+    # Verbatim from Qwen3-4B (live): "hole1" and "hole2" both radius 0.01 at the arm's centre; the same cut
+    # twice used to refuse the whole arm.
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "group", "id": "bracket"},
+        {"shape": "box", "id": "hub", "params": {"width": 0.05, "depth": 0.04, "height": 0.02}, "position": [0.12, 0, 0], "merge": True},
+        {"shape": "beam", "id": "arm", "params": {"length": 0.18, "section": "bar", "width": 0.03, "height": 0.02},
+         "position": [0.16, 0.01, 0], "merge": True, "color": "black"},
+        {"shape": "cylinder", "id": "hole1", "params": {"radius": 0.01}, "position": [0.16, 0.01, 0], "merge": True, "color": "black"},
+        {"shape": "cylinder", "id": "hole2", "params": {"radius": 0.01}, "position": [0.16, 0.01, 0], "merge": True, "color": "black"}])
+    assert "arm" in saved and len(saved["arm"]["cuts"]) == 1
+    assert any(n.startswith("Left out 'hole2': 'arm' already has that same hole there.") for n in data["notes"])
+
+
+def test_parts_piled_on_one_spot_verbatim_are_flagged_with_the_fix(client, token, monkeypatch):
+    # Verbatim from Qwen3-8B (live): the bracket's parts with sizes and no positions, all at the origin.
+    data, objs, _ = _draw(client, token, monkeypatch, [
+        {"shape": "group", "id": "bracket", "merge": True, "label": "Bracket"}] + [
+        {"shape": "box", "id": i, "params": p, "merge": True} for i, p in BRACKET_PARTS + [
+            ("bar1", {"width": 20, "height": 15, "depth": 80}), ("lug1", {"width": 40, "height": 25, "depth": 10})]])
+    (pile,) = [w for w in data["warnings"] if "all on one spot" in w]
+    assert pile.startswith("'plate', 'hub', 'arm', 'bar1', 'lug1' are all on one spot [0, 0, 0]")
+    assert "'hub': {\"relative_to\": \"plate\", \"side\": \"right\"}" in pile
+
+
+def test_a_stack_on_one_spot_is_not_a_pile(client, token, monkeypatch):
+    data, _, _ = _draw(client, token, monkeypatch, [
+        {"id": "base", "shape": "box", "params": {"width": 0.5, "height": 0.1, "depth": 0.5}},
+        {"id": "mid", "shape": "box", "params": {"width": 0.4, "height": 0.1, "depth": 0.4}, "position": [0, 0.1, 0]},
+        {"id": "top", "shape": "box", "params": {"width": 0.3, "height": 0.1, "depth": 0.3}, "position": [0, 0.2, 0]},
+        {"id": "cap", "shape": "box", "params": {"width": 0.2, "height": 0.1, "depth": 0.2}, "position": [0, 0.3, 0]}])
+    assert not any("all on one spot" in w for w in data["warnings"])
+
+
+LIVE_PLAN_4B = """1. bracket_plate | rectangle | width 0.06 height 0.05 depth 0.08 | on the ground
+2. hub_block | box | width 0.05 height 0.04 depth 0.02 | right of bracket_plate
+3. bar_top | pipe | diameter 0.02 length 0.1 | between bracket_plate and hub_block
+4. bar_bottom | pipe | diameter 0.02 length 0.1 | between bracket_plate and hub_block
+5. arm | rectangle | width 0.03 height 0.02 depth 0.1 | right of hub_block
+6. lug1 | box | width 0.04 height 0.025 depth 0.01 | at the end of arm
+7. lug2 | box | width 0.04 height 0.025 depth 0.01 | at the end of arm
+8. hole_lug1 | cylinder | radius 0.01 height 0.05 | in lug1
+9. hole_lug2 | cylinder | radius 0.01 height 0.05 | in lug2
+10. hole_hub | cylinder | radius 0.025 height 0.05 | in hub_block
+after: merge everything into one solid"""
+
+
+def test_clean_plan_bracket_verbatim():
+    from oprel.integrations.scene3d.plan import clean_plan
+    plan = clean_plan(LIVE_PLAN_4B)
+    assert "1. bracket_plate | box | width 0.06 height 0.05 depth 0.08 | on the ground" in plan
+    assert "5. arm | box |" in plan
+    assert "6. lug1 | box | width 0.04 height 0.025 depth 0.01 | right of arm" in plan
+
+
+def test_call_without_ids_takes_the_plans_ids_verbatim(client, token):
+    # Verbatim from Qwen3-4B (live): no ids, placed against the plan's ids, gap 0.1 everywhere (the hint's
+    # example), lugs at the "end" of a box. Nine of ten objects were refused.
+    import asyncio
+    from oprel.integrations.scene3d import tools
+    from oprel.tools.base import ToolContext
+    box = lambda w, h, d: {"width": w, "height": h, "depth": d}  # noqa: E731
+    objects = [
+        {"shape": "rectangle", "params": {"width": 0.06, "depth": 0.08, "thickness": 0.05}, "position": [0, 0, 0]},
+        {"shape": "box", "params": box(0.05, 0.04, 0.02), "placement": {"relative_to": "bracket_plate", "side": "right", "gap": 0.1}},
+        {"shape": "pipe", "params": {"radius": 0.01, "length": 0.1}, "placement": {"between": ["bracket_plate", "hub_block"]}},
+        {"shape": "pipe", "params": {"radius": 0.01, "length": 0.1}, "placement": {"between": ["bracket_plate", "hub_block"]}},
+        {"shape": "rectangle", "params": {"width": 0.03, "depth": 0.1, "thickness": 0.02}, "placement": {"relative_to": "hub_block", "side": "right", "gap": 0.1}},
+        {"shape": "box", "params": box(0.04, 0.025, 0.01), "placement": {"relative_to": "arm", "side": "end", "gap": 0.1}},
+        {"shape": "box", "params": box(0.04, 0.025, 0.01), "placement": {"relative_to": "arm", "side": "end", "gap": 0.1}},
+        {"shape": "cylinder", "params": {"radius": 0.01, "height": 0.05}, "placement": {"relative_to": "lug1", "side": "center", "gap": 0.1}},
+        {"shape": "cylinder", "params": {"radius": 0.01, "height": 0.05}, "placement": {"relative_to": "lug2", "side": "center", "gap": 0.1}},
+        {"shape": "cylinder", "params": {"radius": 0.025, "height": 0.05}, "placement": {"relative_to": "hub_block", "side": "center", "gap": 0.1}}]
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=LIVE_PLAN_4B)
+    data = asyncio.run(tools.add_objects(ctx, {"objects": objects}))
+    ids = {o["id"] for o in data["objects"]}
+    assert {"bracket_plate", "hub_block", "bar_top", "bar_bottom", "arm", "lug1", "lug2"} <= ids
+    assert not [w for w in data["warnings"] if w.startswith("NOT ADDED")]
+    hub, plate = (next(o for o in data["objects"] if o["id"] == i) for i in ("hub_block", "bracket_plate"))
+    assert hub["min"][0] == pytest.approx(plate["max"][0])  # no made-up gap
+    assert any(n.startswith("Put 'lug1' front of 'arm'") for n in data["notes"])
+    # the plan's "after: merge everything into one solid", done with the drawing (no turn is left for it)
+    assert "Merged the drawing into one solid 'part', as the plan says." in data["notes"]
+    assert {o.get("parent") for o in data["objects"] if o["id"] in ("arm", "lug1")} == {"part"}
+
+
+def test_one_merged_solid_in_the_request_adds_the_merge_step():
+    from oprel.integrations.scene3d import integration
+    plan = integration.clean_plan("1. a | box | width 0.1 | on the ground", "Bracket, mm, one merged solid: a plate")
+    assert plan.endswith("after: merge everything into one solid")
+    assert integration.clean_plan(plan, "one merged solid").count("after:") == 1
+
+
+def test_beam_given_box_sizes_verbatim_runs_its_depth(client, token, monkeypatch):
+    # Verbatim from Qwen3-4B (live): the arm as a beam with a depth; refusing it dropped the lugs on it.
+    data, objs, _ = _draw(client, token, monkeypatch, [
+        {"id": "arm", "shape": "beam", "params": {"width": 0.03, "height": 0.02, "depth": 0.15}}])
+    assert objs["arm"]["size"][2] == pytest.approx(0.15)
+
+
+def test_a_broken_part_does_not_keep_the_holes_solid(client, token, monkeypatch):
+    data, _, saved = _draw(client, token, monkeypatch, [
+        {"id": "hub", "shape": "box", "params": {"width": 0.05, "height": 0.04, "depth": 0.02}},
+        {"id": "arm", "shape": "box", "params": {"width": 0.03}},
+        {"id": "hole_hub", "shape": "cylinder", "params": {"radius": 0.01, "height": 0.05},
+         "placement": {"relative_to": "hub", "side": "center", "toward": "up"}}])
+    assert "hole_hub" not in saved and saved["hub"]["cuts"]
+
+
+def test_a_hole_bigger_than_its_part_verbatim_is_left_out_not_the_part(client, token, monkeypatch):
+    # Verbatim from Qwen3-4B (live): a radius 0.025 hole in a 40 x 25 x 10 mm lug; the lug was refused.
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"id": "lug1", "shape": "box", "params": {"width": 0.04, "height": 0.025, "depth": 0.01}},
+        {"id": "hole_lug1", "shape": "cylinder", "params": {"radius": 0.025, "height": 0.05},
+         "placement": {"relative_to": "lug1", "side": "right", "toward": "up"}}])
+    assert "lug1" in saved and "hole_lug1" not in saved and not saved["lug1"].get("cuts")
+    assert ("Left out 'hole_lug1': it is bigger than 'lug1' and would remove all of it. A hole that fits is under "
+            "0.01 m across (radius = half the diameter).") in data["notes"]
+
+
+# Verbatim from Qwen3-8B (live): the twelve-line bracket plan and the call drawn from it.
+LIVE_PLAN_8B = """1. mounting_plate | box | width 60 height 80 depth 5 | on the ground at x 0 z 0
+2. hub | box | width 40 height 20 depth 50 | on the ground at x 120 z 0
+3. upper_strut | box | width 20 height 15 depth 10 | on top of mounting_plate at its right end
+4. lower_strut | box | width 20 height 15 depth 10 | on the ground at x 0 z 0
+5. lobe | cylinder | radius 20 height 20 | on top of hub at its right end
+6. main_arm | box | width 30 height 20 depth 180 | on top of hub at its right end
+7. clevis_left | box | width 25 height 10 depth 40 | on the end of main_arm at its right end
+8. clevis_right | box | width 25 height 10 depth 40 | on the end of main_arm at its right end
+9. hole_in_clevis | cylinder | radius 5 height 10 | on the end of clevis_right at its right end
+10. hole_in_hub | cylinder | radius 12.5 height 20 | on the end of hub at its right end
+11. hole_in_lobe | cylinder | radius 10 height 20 | on the end of lobe at its right end
+12. pocket | box | width 18 height 8 depth 120 | on the end of main_arm at its right end
+13. after: merge everything into one solid"""
+LIVE_CALL_8B = json.loads('{"objects": [{"shape": "box", "id": "mounting_plate", "params": {"width": 60, "height": 80, "depth": 5}, "position": [0, 0, 0], "placement": {"side": "bottom", "align": "left"}}, {"shape": "box", "id": "hub", "params": {"width": 40, "height": 20, "depth": 50}, "position": [120, 0, 0], "placement": {"side": "bottom", "align": "left"}}, {"shape": "box", "id": "upper_strut", "params": {"width": 20, "height": 15, "depth": 10}, "position": [60, 80, 0], "placement": {"side": "top", "align": "right"}}, {"shape": "box", "id": "lower_strut", "params": {"width": 20, "height": 15, "depth": 10}, "position": [0, 0, 0], "placement": {"side": "bottom", "align": "left"}}, {"shape": "cylinder", "id": "lobe", "params": {"radius": 20, "height": 20}, "position": [170, 10, 0], "placement": {"side": "top", "align": "right"}}, {"shape": "box", "id": "main_arm", "params": {"width": 30, "height": 20, "depth": 180}, "position": [170, 10, 0], "placement": {"side": "top", "align": "right"}}, {"shape": "box", "id": "clevis_left", "params": {"width": 25, "height": 10, "depth": 40}, "position": [350, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "box", "id": "clevis_right", "params": {"width": 25, "height": 10, "depth": 40}, "position": [390, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "cylinder", "id": "hole_in_clevis", "params": {"radius": 5, "height": 10}, "position": [430, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "cylinder", "id": "hole_in_hub", "params": {"radius": 12.5, "height": 20}, "position": [170, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "cylinder", "id": "hole_in_lobe", "params": {"radius": 10, "height": 20}, "position": [350, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "box", "id": "pocket", "params": {"width": 18, "height": 8, "depth": 120}, "position": [350, 10, 0], "placement": {"side": "end", "align": "right"}}, {"shape": "group", "id": "part", "merge": true}]}')
+
+
+def test_placements_without_an_object_follow_the_plan_verbatim(client, token):
+    # Every placement came as {"side": ..., "align": ...} with no object: all were dropped. Holes named
+    # "hole_in_hub" went into whatever they overlapped (the lobe), and the plan's merge step came twice.
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B, "Merge all parts into one solid.")
+    assert plan.count("after:") == 1 and "7. clevis_left | box | width 25 height 10 depth 40 | right of main_arm" in plan
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, json.loads(json.dumps(LIVE_CALL_8B))))
+    notes = data["notes"]
+    assert not any(n.startswith("Left out") and "placement" in n for n in notes)
+    for hole, host in (("hole_in_hub", "hub"), ("hole_in_lobe", "lobe"), ("hole_in_clevis", "clevis_right"),
+                       ("pocket", "main_arm")):
+        assert any(n.startswith(f"Made '{hole}' a hole in '{host}'") for n in notes), hole
+    objs = {o["id"]: o for o in data["objects"]}
+    assert objs["upper_strut"]["min"][1] == pytest.approx(objs["mounting_plate"]["max"][1])  # on top of it
+    assert not any("breaks open" in w or "mounting_plate' touches" in w for w in data["warnings"])
+
+
+def test_a_hole_down_a_thin_lug_verbatim_goes_through_its_thickness(client, token, monkeypatch):
+    # Verbatim from Qwen3-8B (live): a 10 mm hole top to bottom in a lug 40 long, 25 tall, 10 thick; each lug
+    # came out in two pieces.
+    data, objs, saved = _draw(client, token, monkeypatch, [
+        {"shape": "box", "id": "clevis_left", "params": {"width": 40, "height": 25, "depth": 10}, "position": [350, 10, 0]},
+        {"shape": "cylinder", "id": "hole_in_clevis_left", "params": {"radius": 5, "height": 25}, "position": [390, 10, 0],
+         "placement": {"relative_to": "clevis_left", "side": "right", "toward": "right"}}])
+    (cut,) = saved["clevis_left"]["cuts"]
+    assert cut["rotation"] == [90, 0, 0] and "height" not in cut["params"]
+    assert cut["position"][1] == pytest.approx(0.0125)
+    assert not any("separate pieces" in w for w in data["warnings"])
+    assert "Turned 'hole_in_clevis_left' to go front to back through 'clevis_left', its thin way: straight down it " \
+           "would have cut 'clevis_left' in two." in data["notes"]
+
+
+def test_unmerging_what_the_user_asked_to_be_one_solid_verbatim_is_refused(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import tools
+    from oprel.tools.base import ToolContext
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV,
+                      plan="1. a | box | width 0.1 | on the ground\nafter: merge everything into one solid")
+    asyncio.run(tools.add_objects(ctx, {"objects": [
+        {"id": "a", "shape": "box", "params": {"width": 0.1, "height": 0.1, "depth": 0.1}}]}))
+    data = asyncio.run(tools.update_objects(ctx, {"updates": [{"id": "part", "merge": False}]}))
+    assert "Kept 'part' one solid: the user asked for one. Make the loose parts touch instead." in data["notes"]
+
+
+def test_clean_plan_on_the_part_at_its_end_is_on_top_verbatim():
+    from oprel.integrations.scene3d.plan import clean_plan
+    plan = clean_plan("6. main_arm | box | width 30 height 20 depth 180 | on top of hub at its right end\n"
+                      "7. clevis_left | box | width 40 height 25 depth 10 | on the main_arm at its right end")
+    assert plan.endswith("on top of main_arm at its right end")
+
+
+LIVE_PLAN_8B_SPEC = """1. mounting_plate | box | width 60 height 80 depth 5 | on the ground at x 0 z 0  
+2. hub | box | width 50 height 20 depth 40 | on the ground at x 120 z 0  
+3. upper_strut | box | width 20 height 15 depth 10 | on top of mounting_plate at its right end, on top of hub at its left end  
+4. lower_strut | box | width 20 height 15 depth 10 | on bottom of mounting_plate at its right end, on left side of hub at its left end  
+5. lobe | cylinder | radius 20 height 20 | on top of hub at its right end  
+6. main_arm | box | width 30 height 20 depth 180 | on right side of hub at its right end  
+7. lug1 | box | width 40 height 25 depth 10 | on right side of main_arm at its right end  
+8. lug2 | box | width 40 height 25 depth 10 | on right side of main_arm at its right end, gap 10 from lug1  
+9. hole1 | hole | diameter 10 | in lug1 and lug2 at x 40 z 0  
+10. hole2 | hole | diameter 25 | in hub at x 120 z 0  
+11. hole3 | hole | diameter 20 | in lobe at x 120 z 0  
+12. pocket | box | width 18 height 8 depth 120 | on top of main_arm at its right end  
+13. after: merge everything into one solid"""
+
+
+def test_clean_plan_own_phrasings_verbatim():
+    # Verbatim from Qwen3-8B (live, the bracket spec, after the "Reading specs" planner lines).
+    from oprel.integrations.scene3d.plan import clean_plan, where_to_placement
+    lines = clean_plan(LIVE_PLAN_8B_SPEC).splitlines()
+    where = {line.split(" | ")[0].split(". ", 1)[1]: line.split(" | ")[3] for line in lines if " | " in line}
+    assert where["upper_strut"] == where["lower_strut"] == "between mounting_plate and hub"
+    assert where["main_arm"] == "right of hub" and where["lug1"] == "right of main_arm"
+    assert where["lug2"] == "in front of lug1, gap 10"
+    assert where["hole1_lug1"].startswith("in lug1") and where["hole1_lug2"].startswith("in lug2")
+    assert where_to_placement(where["lug2"]) == {"relative_to": "lug1", "side": "front", "gap": 10.0}
+    assert lines[-1] == "after: merge everything into one solid" and sum(l.startswith("after:") for l in lines) == 1
+
+
+LIVE_PLAN_8B_DRAWN = """1. mounting_plate | box | width 60 height 80 depth 5 | on the ground at x 0 z 0
+2. hub | box | width 50 height 20 depth 40 | on the ground at x 120 z 0
+3. upper_strut | box | width 20 height 15 depth 10 | on top of mounting_plate at its right end
+4. lower_strut | box | width 20 height 15 depth 10 | on top of mounting_plate at its right end
+5. lobe | cylinder | radius 20 height 20 | on top of hub at its right end
+6. main_arm | box | width 30 height 20 depth 180 | on top of hub at its right end
+7. clevis_left | box | width 40 height 25 depth 10 | right of main_arm
+8. clevis_right | box | width 40 height 25 depth 10 | right of clevis_left gap 10
+9. hole_in_clevis | hole | diameter 10 | in clevis_left at x 40 z 0
+10. hole_in_hub | hole | diameter 25 | in hub at x 120 z 0
+11. hole_in_lobe | hole | diameter 20 | in lobe at x 120 z 0
+12. pocket | box | width 18 height 8 depth 120 | on top of main_arm at its right end
+after: merge everything into one solid"""
+
+
+def test_the_plan_is_drawn_by_the_engine_verbatim(client, token):
+    # Verbatim from Qwen3-8B (live, the bracket spec): the plan fitted in 4k but writing a twelve-object call
+    # from it did not (four tries, each cut off mid-JSON). The engine draws the plan as written instead.
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_DRAWN, "Merge all parts into one solid.")
+    (name, args), = integration.plan_calls(plan)
+    assert name == "scene_add_objects" and len(args["objects"]) == 13
+    by_id = {o["id"]: o for o in args["objects"]}
+    assert by_id["hub"]["position"] == [120.0, 0.0, 0.0]
+    # the second lug was "right of" the first, gap 10: the two stand side by side on the arm's end instead
+    assert by_id["clevis_left"]["placement"] == {"relative_to": "main_arm", "side": "right", "offset": [0, 0, -10.0]}
+    assert by_id["clevis_right"]["placement"] == {"relative_to": "main_arm", "side": "right", "offset": [0, 0, 10.0]}
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not [w for w in data["warnings"] if w.startswith("NOT ADDED")]
+    for hole, host in (("hole_in_clevis", "clevis_left"), ("hole_in_clevis_right", "clevis_right"),
+                       ("hole_in_hub", "hub"), ("hole_in_lobe", "lobe"), ("pocket", "main_arm")):
+        assert any(n.startswith(f"Made '{hole}' a hole in '{host}'") for n in data["notes"]), hole
+    assert "Merged the drawing into one solid 'part', as the plan says." in data["notes"]
+
+
+BRACKET_SPEC = """Draw a cast aluminium bracket, lying flat, all sizes in mm.
+
+1. Mounting plate: a thin upright plate at the left end, 80 tall, 60 wide, 5 thick.
+2. Hub: a block 50 long, 40 wide, 20 tall, its centre 120 to the right of the plate, resting on the ground.
+3. Upper strut: a bar 20 wide, 15 thick, running from the top of the mounting plate down to the top of the hub, touching both.
+4. Lower strut: a bar 20 wide, 15 thick, running from the bottom of the mounting plate to the left side of the hub, touching both.
+5. Lobe: a half-round boss 40 wide, 20 thick on top of the hub, at its right end.
+6. Main arm: a bar 180 long, 30 wide, 20 tall, starting at the right side of the hub and running right, touching it.
+7. Clevis: two lugs at the right end of the main arm, each 40 long, 25 tall, 10 thick, with a 10 gap between them.
+8. A 10 diameter hole through both lugs, 15 from their right end.
+9. A 25 diameter round cut-out through the hub, and a 20 diameter cut-out through the lobe.
+10. A pocket 120 long, 18 wide, 8 deep in the top of the main arm.
+11. Merge all parts into one solid."""
+
+LIVE_PLAN_8B_STRUTS = LIVE_PLAN_8B_DRAWN.replace("depth 10 | on top of mounting_plate", "depth 15 | on top of mounting_plate")
+
+
+def test_the_users_spec_overrides_the_planners_layout_verbatim(client, token):
+    # Verbatim from Qwen3-8B (live, this spec): arm "on top of hub" 180 deep, both struts on top of the plate,
+    # the second lug "right of" the first. The spec's own words for each part win.
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_STRUTS, BRACKET_SPEC)
+    rows = {line.split(" | ")[0].split(". ", 1)[1]: line.split(" | ")[1:] for line in plan.splitlines() if " | " in line}
+    assert rows["mounting_plate"][1:] == ["width 5 height 80 depth 60", "on the ground at x 0 z 0"]
+    assert rows["hub"][1:] == ["width 50 height 20 depth 40", "on the ground at x 120 z 0"]
+    assert rows["upper_strut"][2] == "between mounting_plate and hub, from top to top"
+    assert rows["lower_strut"][2] == "between mounting_plate and hub, from bottom to bottom"
+    assert rows["main_arm"][1:] == ["width 180 height 20 depth 30", "right of hub"]
+    assert rows["lobe"][2] == "on top of hub at its right end"
+    assert rows["clevis_left"][2] == "right of main_arm"
+    assert rows["clevis_right"][2] == "in front of clevis_left, gap 10"
+    assert rows["pocket"][1] == "width 120 height 8 depth 18"
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not [w for w in data["warnings"] if "touches nothing" in w or "separate bodies" in w], data["warnings"]
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    scene = compile_scene(get_scene(CONV)["objects"])
+    mm = {oid: ([round(float(v) * 1000) for v in co.bbox[0]], [round(float(v) * 1000) for v in co.bbox[1]])
+          for oid, co in scene.objects.items()}
+    assert mm["main_arm"] == ([145, 0, -15], [325, 20, 15])  # right of the hub, running right
+    assert mm["clevis_left"] == ([325, 0, -15], [365, 25, -5])  # the two lugs on its end, the 10 gap centred
+    assert mm["clevis_right"] == ([325, 0, 5], [365, 25, 15])
+    assert mm["upper_strut"] == ([-3, 6, -10], [123, 79, 10])  # sloping from the top of the plate to the hub
+    assert mm["lower_strut"] == ([0, 0, -10], [120, 15, 10])  # along the ground
+    assert any(n.startswith("Made 'hole_in_clevis_right' a hole in 'clevis_right'") for n in data["notes"])
+    assert scene.merged["part"].bodies == 1 and not data["warnings"]
+
+
+LIVE_PLAN_8B_NO_GAP = """1. mounting_plate | box | width 5 height 80 depth 60 | on the ground at x 0 z 0
+2. hub | box | width 50 height 20 depth 40 | on the ground at x 120 z 0
+3. upper_strut | box | width 20 height 15 depth 15 | between mounting_plate and hub, at the top
+4. lower_strut | box | width 20 height 15 depth 15 | between mounting_plate and hub
+5. lobe | cylinder | radius 20 height 20 | on top of hub at its right end
+6. main_arm | box | width 180 height 20 depth 30 | right of hub
+7. clevis_left | box | width 40 height 25 depth 10 | right of main_arm
+8. clevis_right | box | width 40 height 25 depth 10 | right of main_arm
+9. hole_in_clevis | hole | diameter 10 | in clevis_left at x 40 z 0
+10. hole_in_hub | hole | diameter 25 | in hub at x 120 z 0
+11. hole_in_lobe | hole | diameter 20 | in lobe at x 120 z 0
+12. pocket | box | width 120 height 8 depth 18 | on top of main_arm at its right end
+after: merge everything into one solid"""
+
+
+def test_lugs_planned_without_their_gap_and_a_sloping_strut_verbatim(client, token):
+    # Verbatim from Qwen3-8B (live, the bracket spec): both lugs "right of main_arm", no gap, one inside the
+    # other; the upper strut (top of the plate down to the top of the hub) lay flat on the lower one.
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_NO_GAP, BRACKET_SPEC)
+    assert "8. clevis_right | box | width 40 height 25 depth 10 | in front of clevis_left, gap 10" in plan
+    (_, args), = integration.plan_calls(plan)
+    by_id = {o["id"]: o for o in args["objects"]}
+    assert by_id["upper_strut"]["placement"] == {"between": ["mounting_plate", "hub"], "ends": ["top", "top"]}
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    scene = compile_scene(get_scene(CONV)["objects"])
+    mm = {oid: ([round(float(v) * 1000) for v in co.bbox[0]], [round(float(v) * 1000) for v in co.bbox[1]])
+          for oid, co in scene.objects.items()}
+    assert mm["clevis_left"] == ([325, 0, -15], [365, 25, -5]) and mm["clevis_right"] == ([325, 0, 5], [365, 25, 15])
+    assert mm["upper_strut"][1][1] == 79 and scene.merged["part"].bodies == 1 and not data["warnings"]
+
+
+def _bracket_drawn(text=BRACKET_SPEC):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_NO_GAP, text)
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    return plan, asyncio.run(tools.add_objects(ctx, args))
+
+
+def _solid_at(mesh, point, size=0.001):
+    import manifold3d as m3
+    from oprel.integrations.scene3d.engine.cuts import as_solid
+    probe = m3.Manifold.cube([size] * 3).translate([c - size / 2 for c in point])
+    return (as_solid(mesh, "x") ^ probe).volume() > 0.5 * size ** 3
+
+
+def test_a_topology_optimised_request_is_one_smooth_casting(client, token):
+    # "Now can you implement topological geometry drawing": the bracket spec, asked for topology-optimised.
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    plan, data = _bracket_drawn(BRACKET_SPEC.replace("cast aluminium bracket", "topology-optimised cast aluminium bracket"))
+    assert plan.splitlines()[-1] == "after: merge everything into one smooth solid"
+    assert "Blended 'part' into one smooth solid: fillets 15 mm wide where its parts meet (\"smooth\" on 'part' " \
+           "sets the width)." in data["notes"]
+    scene = compile_scene(get_scene(CONV)["objects"])
+    solid = scene.merged["part"]
+    assert solid.bodies == 1 and solid.mesh.is_watertight and not data["warnings"]
+
+    def sharp_mesh():
+        objs = [{**o, "params": {}} if o["id"] == "part" else o for o in get_scene(CONV)["objects"]]
+        return compile_scene(objs).merged["part"].mesh
+    lo, hi = solid.mesh.bounds
+    outline = scene.objects["part"].bbox
+    assert lo[1] >= -1e-6 and lo[0] >= outline[0][0] - 1e-6  # no fillet below the ground or behind the plate
+    assert _solid_at(solid.mesh, [0.005, 0.007, 0.013])  # the fillet where the lower strut meets the plate
+    assert not _solid_at(sharp_mesh(), [0.005, 0.007, 0.013])  # (empty corner without it)
+    assert not _solid_at(solid.mesh, [0.355, 0.012, 0.0])  # the gap between the clevis lugs stays open
+    assert not _solid_at(solid.mesh, [0.12, 0.03, 0.0])  # the lobe's hole
+
+
+def test_spec_sizes_replace_a_planned_size_that_matches_nothing_verbatim():
+    # Qwen3-8B (live): "13. pocket | box | width 18 height 12 depth 8 | ..." for "120 long, 18 wide, 8 deep",
+    # and its merge step written twice.
+    from oprel.integrations.scene3d import integration
+    plan = integration.clean_plan(
+        LIVE_PLAN_8B_NO_GAP.replace("width 120 height 8 depth 18", "width 18 height 12 depth 8")
+        + "\nafter: merge everything into one solid", BRACKET_SPEC.replace("cast", "topology-optimised cast"))
+    assert "12. pocket | box | width 120 height 8 depth 18 | on top of main_arm at its right end" in plan
+    assert plan.count("after:") == 1
+
+
+WEB_SPEC = BRACKET_SPEC.replace("cast aluminium", "topology-optimised cast aluminium").replace(
+    "11. Merge all parts into one solid.",
+    "11. Web: a plate 8 thick filling the space between the upper strut and the lower strut, with 2 lightening "
+    "windows.\n12. Merge all parts into one solid.")
+
+
+def test_a_web_between_the_struts_has_windows_and_blends_in(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    # Qwen3-8B (live, this spec): "14. web | box | width 20 height 15 depth 5 | between upper_strut and lower_strut"
+    plan = integration.clean_plan(LIVE_PLAN_8B_NO_GAP.replace(
+        "12. pocket", "13. web | box | width 20 height 15 depth 5 | between upper_strut and lower_strut\n12. pocket"),
+        WEB_SPEC)
+    assert "web | box | thickness 8 windows 2 | between upper_strut and lower_strut" in plan
+    (_, args), = integration.plan_calls(plan)
+    by_id = {o["id"]: o for o in args["objects"]}
+    assert by_id["web"]["shape"] == "web" and by_id["web"]["params"] == {"thickness": 8, "windows": 2}
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    scene = compile_scene(get_scene(CONV)["objects"])
+    web = scene.objects["web"]
+    assert len(web.spec["params"]["holes"]) == 2 and abs(web.spec["params"]["thickness"] - 0.008) < 1e-9
+    solid = scene.merged["part"]
+    assert solid.bodies == 1 and solid.mesh.is_watertight
+    for hole in web.spec["params"]["holes"]:  # each window is open right through the casting
+        from shapely.geometry import Polygon
+        c = Polygon(hole).representative_point()
+        x, y = c.x, c.y
+        assert not _solid_at(solid.mesh, [x, y, 0.0]), (x, y)
+    assert _solid_at(solid.mesh, [0.007, 0.035, 0.0])  # web material between the first window and the plate
+
+
+def test_smooth_true_on_an_existing_group_is_given_a_radius(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import tools
+    from oprel.tools.base import ToolContext
+    _bracket_drawn()
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV)
+    data = asyncio.run(tools.update_objects(ctx, {"updates": [{"id": "part", "params": {"smooth": True}}]}))
+    assert any(n.startswith("Blended 'part' into one smooth solid: fillets 15 mm") for n in data["notes"])
+    assert not data["warnings"]
+
+
+def test_strut_ends_pass_validation_but_are_not_offered_to_the_model():
+    # Live: "ends" was stripped by the executor's argument check (the unit test called the tool directly).
+    from oprel.integrations.scene3d import integration
+    from oprel.tools.validation import validate_arguments
+    add = next(t for t in integration.tools() if t.name == "scene_add_objects")
+    args = validate_arguments(add.parameters, {"objects": [
+        {"id": "s", "shape": "box", "placement": {"between": ["a", "b"], "ends": ["top", "top"]}}]})
+    assert args["objects"][0]["placement"]["ends"] == ["top", "top"]
+    assert '"ends"' not in json.dumps(add.to_openai_schema())
+
+
+def test_a_pin_hole_planned_in_the_second_lug_goes_through_both_verbatim():
+    # Qwen3-8B (live): "9. hole_in_clevis | hole | diameter 10 | in clevis_right at x 40 z 0".
+    from oprel.integrations.scene3d import integration
+    plan = integration.clean_plan(LIVE_PLAN_8B_NO_GAP.replace("in clevis_left at", "in clevis_right at"), BRACKET_SPEC)
+    (_, args), = integration.plan_calls(plan)
+    holes = {o["id"]: o["placement"]["relative_to"] for o in args["objects"] if o["shape"] == "hole"}
+    assert holes["hole_in_clevis"] == "clevis_right" and holes["hole_in_clevis_left"] == "clevis_left"
+
+
+def test_a_hole_as_wide_as_its_part_keeps_a_wall_verbatim(client, token):
+    # Qwen3-8B (live, the bracket spec): lobe planned as a 40 x 20 x 20 box with a 20 diameter hole; it split in two.
+    import asyncio
+    from oprel.integrations.scene3d import tools
+    from oprel.tools.base import ToolContext
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV)
+    data = asyncio.run(tools.add_objects(ctx, {"objects": [
+        {"id": "lobe", "shape": "box", "params": {"width": 40, "height": 20, "depth": 20}},
+        {"id": "hole_in_lobe", "shape": "hole", "params": {"diameter": 20},
+         "placement": {"relative_to": "lobe", "side": "center"}}]}))
+    assert "Made 'hole_in_lobe' 0.012 m across instead of 0.02: as wide as 'lobe' it would have cut it in two." \
+        in data["notes"]
+    assert not [w for w in data["warnings"] if "separate pieces" in w]
+
+
+def test_a_loose_part_is_told_the_exact_placement():
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    scene = compile_scene([
+        {"id": "g", "shape": "group"},
+        {"id": "a", "parent": "g", "shape": "box", "params": {"width": 0.04, "height": 0.025, "depth": 0.01},
+         "position": [0, 0.1, 0]},
+        {"id": "b", "parent": "g", "shape": "box", "params": {"width": 0.04, "height": 0.025, "depth": 0.01},
+         "placement": {"relative_to": "a", "side": "right", "gap": 0.01}},
+        {"id": "c", "parent": "g", "shape": "box", "params": {"width": 0.04, "height": 0.025, "depth": 0.01},
+         "position": [0, 0.1, 0.05]}])
+    loose = {w.split("'")[1]: w for w in scene.warnings if "touches nothing" in w}
+    assert 'send "placement": {"relative_to": "a", "side": "right"} on \'b\' (no gap)' in loose["b"]
+    assert 'send "placement": {"relative_to": "a", "side": "front"} on \'c\'' in loose["c"]
+
+
+def test_a_planned_request_is_drawn_before_the_models_first_turn(client, token, monkeypatch):
+    model = ScriptedModel([
+        AssistantTurn(content="1. base | box | width 0.4 height 0.05 depth 0.3 | on the ground\n"
+                              "2. post | cylinder | radius 0.02 height 0.3 | on top of base\n"
+                              "3. cap | sphere | radius 0.04 | on top of post\n"
+                              "4. ring | torus | major_radius 0.05 minor_radius 0.01 | on top of base"),
+        AssistantTurn(content="Drew the base with a post, a cap and a ring."),
+    ])
+    monkeypatch.setattr(loop, "resolve_adapter", lambda name: model)
+    r = client.post("/v1/chat/completions", headers={"X-Oprel-Token": token}, json={
+        "model": "fake-local", "stream": True, "enable_tools": ["scene3d"], "conversation_id": CONV,
+        "messages": [{"role": "user", "content": "Draw a base, a post on it, a cap on the post and a ring on the base."}]})
+    events = [json.loads(l[6:])["oprel_event"] for l in r.text.splitlines()
+              if l.startswith("data: ") and l != "data: [DONE]" and "oprel_event" in l]
+    (result,) = [e for e in events if e["type"] == "tool_result"]
+    assert result["ok"] and result["data"]["total_objects"] == 4
+    # the model's turn after it saw the drawn result and the note, with the call in its history as {}
+    seen = model.seen[1]["messages"]
+    assert "The plan is drawn already" in seen[1]["content"]
+    assert seen[2]["tool_calls"][0]["function"]["arguments"] == "{}"
+
+
+# The target picture's features, in the user's words: a truss of windows between the struts and the hub, a
+# half-round lobe, an arm tapering toward the clevis, rounded clevis eyes stacked one above the other.
+CASTING_SPEC = """Draw a topology-optimised cast aluminium bracket, lying flat, all sizes in mm.
+
+1. Mounting plate: a thin upright plate at the left end, 80 tall, 60 wide, 5 thick.
+2. Hub: a block 50 long, 40 wide, 40 tall, its centre 120 to the right of the plate, resting on the ground.
+3. Upper strut: a bar 20 wide, 15 thick, running from the top of the mounting plate down to the top of the hub, touching both.
+4. Lower strut: a bar 20 wide, 15 thick, running from the bottom of the mounting plate to the left side of the hub, touching both.
+5. Lobe: a half-round boss 50 wide, 25 tall, 20 thick, on top of the hub, at its right end.
+6. Main arm: a bar 180 long, 40 tall, 20 thick, tapering to 30 tall at its right end, starting at the right side of the hub and running right, touching it.
+7. Clevis: two lugs at the right end of the main arm, each 40 long, 12 tall, 20 thick, with rounded eyes, stacked one above the other with a 6 gap between them.
+8. A 8 diameter hole through both eyes.
+9. Web: a plate 8 thick filling the space between the upper strut and the lower strut, with 3 lightening windows.
+10. Merge all parts into one solid."""
+
+# As Qwen3-8B plans this kind of spec (its own phrasings from the live bracket runs): the lobe a cylinder,
+# no taper, no rounding, both lugs "right of main_arm", the pin hole in one lug.
+CASTING_PLAN = """1. mounting_plate | box | width 5 height 80 depth 60 | on the ground at x 0 z 0
+2. hub | box | width 50 height 40 depth 40 | on the ground at x 120 z 0
+3. upper_strut | box | width 20 height 15 depth 15 | between mounting_plate and hub, at the top
+4. lower_strut | box | width 20 height 15 depth 15 | between mounting_plate and hub
+5. lobe | cylinder | radius 25 height 20 | on top of hub at its right end
+6. main_arm | box | width 180 height 40 depth 20 | right of hub
+7. clevis_lug1 | box | width 40 height 12 depth 20 | right of main_arm
+8. clevis_lug2 | box | width 40 height 12 depth 20 | right of main_arm
+9. hole_in_clevis | hole | diameter 8 | in clevis_lug1
+10. web | box | width 100 height 50 depth 8 | between upper_strut and lower_strut
+after: merge everything into one solid"""
+
+
+def test_the_spec_shapes_the_lobe_arm_and_eyes():
+    from oprel.integrations.scene3d import integration
+    plan = integration.clean_plan(CASTING_PLAN, CASTING_SPEC)
+    assert "lobe | box | width 50 height 25 depth 20 rounded top | on top of hub at its right end" in plan
+    assert "main_arm | box | width 180 height 40 depth 20 taper 0.75 | right of hub" in plan
+    assert "clevis_lug1 | box | width 40 height 12 depth 20 rounded right | right of main_arm" in plan
+    assert "clevis_lug2 | box | width 40 height 12 depth 20 rounded right | on top of clevis_lug1, gap 6" in plan
+    assert "web | box | thickness 8 windows 3 |" in plan
+    (_, args), = integration.plan_calls(plan)
+    by_id = {o["id"]: o for o in args["objects"]}
+    # stacked on the arm's narrow end (30 tall): the pair (12 + 6 + 12) fills it from the ground up
+    assert by_id["clevis_lug1"]["placement"] == {"relative_to": "main_arm", "side": "right", "offset": [0, 0.0, 0]}
+    assert by_id["clevis_lug2"]["placement"] == {"relative_to": "main_arm", "side": "right", "offset": [0, 18.0, 0]}
+    assert "hole_in_clevis_lug2" in by_id  # the pin goes through both eyes
+    assert by_id["web"]["params"] == {"thickness": 8, "windows": 3}
+
+
+def test_a_half_cylinder_the_engine_has_not_is_a_box_rounded_on_top():
+    from oprel.integrations.scene3d.plan import plan_objects
+    obj, = plan_objects("1. lobe | half_cylinder | radius 20 height 15 | on the ground at x 0 z 0")
+    assert obj["shape"] == "box" and obj["params"] == {"width": 40, "height": 20, "depth": 15, "rounded": "top"}
+
+
+def test_the_casting_has_a_truss_web_a_half_round_lobe_a_taper_and_stacked_eyes(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(CASTING_PLAN, CASTING_SPEC)
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    assert "Put 'hole_in_clevis' through the round eye of 'clevis_lug1', front to back, centred in it." in data["notes"]
+    scene = compile_scene(get_scene(CONV)["objects"])
+    solid = scene.merged["part"]
+    assert solid.bodies == 1 and solid.mesh.is_watertight
+    m = solid.mesh
+    from shapely.geometry import Polygon
+    holes = scene.objects["web"].spec["params"]["holes"]
+    assert len(holes) == 3
+    for hole in holes:  # each window open right through
+        c = Polygon(hole).representative_point()
+        assert not _solid_at(m, [c.x, c.y, 0.0]), (c.x, c.y)
+    # the lobe: a half-disc 25 mm round on the hub (centre x 0.12, y 0.04); its corners are not there
+    assert _solid_at(m, [0.12, 0.063, 0.0]) and not _solid_at(m, [0.098, 0.062, 0.0])
+    # the arm: 40 tall by the hub, near 30 at its end
+    assert _solid_at(m, [0.17, 0.037, 0.0]) and not _solid_at(m, [0.31, 0.035, 0.0])
+    # the eyes: stacked with the gap open between them, round ends, each with its pin hole and a wall round it
+    for cy in (0.006, 0.024):
+        assert not _solid_at(m, [0.359, cy, 0.0], 0.0005)
+        assert _solid_at(m, [0.359, cy + 0.0048, 0.0], 0.0005)
+        assert not _solid_at(m, [0.3645, cy - 0.0055, 0.0], 0.0005)
+    assert not _solid_at(m, [0.345, 0.015, 0.0])
+    # no bead where the lugs meet the arm flush: nothing past their 20 mm thickness
+    assert not _solid_at(m, [0.325, 0.006, 0.0115], 0.0005)
+
+
+# Verbatim from Qwen3-8B (live, CASTING_SPEC), as drawn after the spec reader: the pin one hole "between" the lugs.
+LIVE_PLAN_8B_CASTING = """1. mounting_plate | box | width 5 height 80 depth 60 | on the ground at x 0 z 0
+2. hub | box | width 50 height 40 depth 40 | on the ground at x 120 z 0
+3. upper_strut | box | width 20 height 15 depth 5 | between mounting_plate and hub, from top to top
+4. lower_strut | box | width 20 height 15 depth 5 | between mounting_plate and hub, from bottom to bottom
+5. lobe | box | width 50 height 25 depth 20 rounded top | on top of hub at its right end
+6. main_arm | box | width 180 height 40 depth 20 taper 0.75 | right of hub
+7. clevis_upper | box | width 40 height 12 depth 20 rounded right | right of main_arm
+8. clevis_lower | box | width 40 height 12 depth 20 rounded right | on top of clevis_upper, gap 6
+9. hole | cylinder | radius 4 height 40 | between clevis_upper and clevis_lower
+10. web | box | thickness 8 windows 3 | between upper_strut and lower_strut
+after: merge everything into one smooth solid"""
+
+
+def test_a_pin_hole_between_two_eyes_goes_through_both_verbatim(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_CASTING, CASTING_SPEC)
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    for lug in ("clevis_upper", "clevis_lower"):
+        assert any(n.startswith("Put '") and f"round eye of '{lug}'" in n for n in data["notes"]), data["notes"]
+    m = compile_scene(get_scene(CONV)["objects"]).merged["part"].mesh
+    for cy in (0.006, 0.024):
+        assert not _solid_at(m, [0.359, cy, 0.0], 0.0005)
+
+
+def test_eye_bosses_and_a_pocket_in_the_front_face(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    spec = CASTING_SPEC.replace("each 40 long, 12 tall, 20 thick, with rounded eyes, stacked one above the other with a 6 gap",
+                                "each 40 long, 10 tall, 20 thick, with rounded eyes 13 across, stacked one above the other "
+                                "with a 4 gap").replace(
+        "9. Web:", "9. A pocket 100 long, 16 tall, 5 deep in the front of the main arm.\n10. Web:").replace(
+        "10. Merge", "11. Merge")
+    plan = integration.clean_plan(CASTING_PLAN.replace("height 12 depth 20", "height 10 depth 20").replace(
+        "10. web", "11. pocket | box | width 100 height 16 depth 5 | on top of main_arm\n10. web"), spec)
+    assert "clevis_lug2 | box | width 40 height 10 depth 20 rounded right eye 13 | on top of clevis_lug1, gap 4" in plan
+    assert "pocket | box | width 100 height 16 depth 5 | in front of main_arm" in plan
+    (_, args), = integration.plan_calls(plan)
+    by_id = {o["id"]: o for o in args["objects"]}
+    assert by_id["clevis_lug2"]["placement"]["offset"] == [0, 17.0, 0]  # stacked by the eye's 13, not the bar's 10
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    scene = compile_scene(get_scene(CONV)["objects"])
+    m = scene.merged["part"].mesh
+    assert scene.merged["part"].bodies == 1
+    # eyes: 13 mm bosses at the lug ends (x 0.3585) on 10 mm bars, a pin hole in each
+    for cy in (0.0065, 0.0235):
+        assert not _solid_at(m, [0.3585, cy, 0.0], 0.0005)
+        assert _solid_at(m, [0.3585, cy + 0.0055, 0.0], 0.0005)  # boss wall, above the 10 mm bar's edge
+    # the pocket: 5 mm into the arm's front face, the back face whole
+    arm = scene.objects["main_arm"]
+    cx = float(arm.bbox[0][0] + arm.bbox[1][0]) / 2
+    assert not _solid_at(m, [cx, 0.02, 0.008], 0.001) and _solid_at(m, [cx, 0.02, -0.004], 0.001)
+
+
+CAR_SPEC = """Make a small car. Sizes in mm. The car's length runs left to right, with the nose at the right.
+1. Body: a box 400 long, 80 tall, 180 wide (front to back), raised 40 above the ground.
+2. Cabin: a box 220 long, 70 tall, 160 wide, on top of the body, 40 in from its left end, tapering to 40 tall toward the right (the windscreen slope).
+3. Side windows: a pocket 160 long, 40 tall, 4 deep in the front of the cabin, and the same pocket in the back of the cabin.
+4. Wheels: four cylinders, 50 radius, 30 thick, axis front to back. Two in front of the body and two behind it, each pair 120 in from the left and right ends, with the wheel centres level with the bottom of the body.
+5. A 20 diameter hole through the middle of each wheel.
+6. Headlights: two cylinders, 12 radius, 6 long, on the right end of the body, 50 in from each side, at mid-height.
+7. Merge the body and cabin into one solid. Keep the wheels and headlights as separate parts."""
+
+LIVE_PLAN_8B_CAR = """1. body | box | width 400 height 80 depth 180 | on the ground at x 0 z 0
+2. cabin | box | width 220 height 70 depth 160 taper 0.571429 | on top of body
+3. front_window | pocket | length 160 height 40 depth 4 | in front of cabin at its front end
+4. back_window | pocket | length 160 height 40 depth 4 | in back of cabin at its back end
+5. front_left_wheel | cylinder | radius 50 height 30 | in front of body at its left end
+6. front_right_wheel | cylinder | radius 50 height 30 | in front of body at its right end
+7. back_left_wheel | cylinder | radius 50 height 30 | behind body at its left end
+8. back_right_wheel | cylinder | radius 50 height 30 | behind body at its right end
+9. front_left_wheel_hole | hole | diameter 20 | through front_left_wheel
+10. front_right_wheel_hole | hole | diameter 20 | through front_right_wheel
+11. back_left_wheel_hole | hole | diameter 20 | through back_left_wheel
+12. back_right_wheel_hole | hole | diameter 20 | through back_right_wheel
+13. front_left_headlight | cylinder | radius 12 height 6 | on the right end of body at its left end
+14. front_right_headlight | cylinder | radius 12 height 6 | on the right end of body at its right end
+after: merge body cabin into one solid"""
+
+
+LIVE_PLAN_8B_CAR_2 = """1. body | box | width 400 height 80 depth 180 | on the ground at x 0 z 0
+2. cabin | box | width 220 height 70 depth 160 taper 0.571429 | on top of body
+3. front_window | pocket | length 160 height 40 depth 4 | in front of cabin at its front end
+4. back_window | pocket | length 160 height 40 depth 4 | in back of cabin at its back end
+5. front_left_wheel | cylinder | radius 50 height 30 | left of body at x 0 z 180
+6. front_right_wheel | cylinder | radius 50 height 30 | right of body at x 400 z 180
+7. back_left_wheel | cylinder | radius 50 height 30 | left of body at x 0 z -180
+8. back_right_wheel | cylinder | radius 50 height 30 | right of body at x 400 z -180
+9. front_wheel_hole | hole | diameter 20 | through front_right_wheel
+10. back_wheel_hole | hole | diameter 20 | through back_right_wheel
+11. front_left_headlight | cylinder | radius 12 height 6 | on the right end of body at x 400 z 0
+12. front_right_headlight | cylinder | radius 12 height 6 | on the right end of body at x 400 z 0
+after: merge body cabin into one solid"""
+
+
+LIVE_PLAN_8B_CAR_3 = """1. body | box | width 400 height 80 depth 180 | on the ground
+2. cabin | box | width 220 height 70 depth 160 taper 0.571429 | on top of body
+3. front_window | pocket | width 160 height 40 depth 4 | in front of cabin at its left end
+4. back_window | pocket | width 160 height 40 depth 4 | in back of cabin at its left end
+5. front_left_wheel | cylinder | radius 50 height 30 | in front of body at its left end
+6. front_right_wheel | cylinder | radius 50 height 30 | in front of body at its right end
+7. back_left_wheel | cylinder | radius 50 height 30 | behind body at its left end
+8. back_right_wheel | cylinder | radius 50 height 30 | behind body at its right end
+9. front_left_headlight | cylinder | radius 12 height 6 | on the right end of body
+10. front_right_headlight | cylinder | radius 12 height 6 | on the right end of body
+11. hole | cylinder | radius 20 height 30 | in back_right_wheel
+after: merge body and cabin into one solid"""
+
+
+@pytest.mark.parametrize("live", [LIVE_PLAN_8B_CAR, LIVE_PLAN_8B_CAR_2, LIVE_PLAN_8B_CAR_3],
+                         ids=["at-its-end", "at-x-z", "hole-with-a-height"])
+def test_a_car_stands_on_four_wheels_with_windows_and_lamps(client, token, live):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(live, CAR_SPEC)
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    objs = get_scene(CONV)["objects"]
+    scene = compile_scene(objs)
+    body = scene.objects["body"].bbox
+    assert abs(float(body[0][1]) - 0.05) < 1e-6  # lifted onto the wheels
+    wheels = {w: scene.objects[w].bbox for w in ("front_left_wheel", "front_right_wheel", "back_left_wheel", "back_right_wheel")}
+    for w, (lo, hi) in wheels.items():
+        assert abs(float(lo[1])) < 1e-6 and abs(float(hi[1]) - 0.1) < 1e-6, w  # standing, on the ground
+        assert abs(float(hi[2] - lo[2]) - 0.03) < 1e-6, w  # facing out: 30 thick front to back
+    # in arches: the outer face just proud of the side, most of the wheel inside the body's outline
+    assert float(wheels["front_left_wheel"][0][2]) < float(body[1][2]) < float(wheels["front_left_wheel"][1][2])
+    assert float(wheels["back_left_wheel"][0][2]) < float(body[0][2]) < float(wheels["back_left_wheel"][1][2])
+    car = scene.merged["part"].mesh
+    for w, (lo, hi) in wheels.items():
+        cx, cz = float(lo[0] + hi[0]) / 2, float(lo[2] + hi[2]) / 2
+        assert not _solid_at(car, [cx, 0.104, cz], 0.002), w  # the arch over the wheel
+        assert _solid_at(car, [cx, 0.104, 0.0], 0.002), w  # the body whole behind it
+    assert float(wheels["front_left_wheel"][1][0]) < 0 < float(wheels["front_right_wheel"][0][0])
+    for w, (lo, hi) in wheels.items():  # hub holes through the wheels' middles, front to back
+        c = (lo + hi) / 2
+        m = scene.objects[w].built.mesh.copy().apply_transform(scene.objects[w].instances[0])
+        assert not _solid_at(m, [c[0], c[1], c[2]], 0.002) and _solid_at(m, [c[0], c[1] + 0.03, c[2]], 0.002), w
+    lamps = [scene.objects[f"front_{s}_headlight"].bbox for s in ("left", "right")]
+    for lo, hi in lamps:
+        assert float(lo[0]) >= float(body[1][0]) - 1e-6  # on the nose, not inside it
+        assert float(body[0][1]) < float(lo[1]) and float(hi[1]) < float(body[1][1])
+    assert abs(float(lamps[0][0][2] - lamps[1][0][2])) > 0.05  # one each side
+    cabin = next(o for o in objs if o["id"] == "cabin")
+    assert len(cabin.get("cuts") or []) == 2 and {c.get("side") for c in cabin["cuts"]} == {"front", "back"}
+    assert set(scene.merged) == {"part"}
+    assert {o["id"] for o in objs if o.get("parent") == "part"} == {"body", "cabin"}
+
+
+def test_the_spec_gives_a_cabin_a_sloping_roof_and_a_body_rounded_corners():
+    from oprel.integrations.scene3d import integration
+    spec = CAR_SPEC.replace("raised 40 above the ground.", "on the ground, with rounded corners 25.").replace(
+        "40 in from its left end, tapering to 40 tall toward the right (the windscreen slope).",
+        "its roof 130 long (the windscreen and rear window slope in), with rounded corners 12.")
+    plan = integration.clean_plan(LIVE_PLAN_8B_CAR.replace(" taper 0.571429", ""), spec)
+    assert "body | box | width 400 height 80 depth 180 corner 25 |" in plan
+    assert "cabin | box | width 220 height 70 depth 160 roof 130 corner 12 |" in plan
+
+
+CAR_SPEC_SHAPED = """Make a small car. Sizes in mm. The car's length runs left to right, with the nose at the right.
+
+1. Body: a box 400 long, 80 tall, 180 wide (front to back), on the ground, with rounded corners 25.
+2. Cabin: a box 240 long, 70 tall, 160 wide, on top of the body, its roof 130 long (the windscreen and rear window slope in), with rounded corners 12.
+3. Windows: a pocket 150 long, 40 tall, 4 deep in the front of the cabin (front_window), and the same pocket in the back of the cabin (back_window).
+4. Wheels: four cylinders, 50 radius, 30 thick, named front_left_wheel, front_right_wheel, back_left_wheel and back_right_wheel. The front ones go in front of the body and the back ones behind it, at its left and right ends.
+5. A 20 diameter hole through the middle of each wheel.
+6. Headlights: two cylinders, 12 radius, 6 thick, named front_left_headlight and front_right_headlight, on the right end of the body.
+7. Merge body and cabin into one solid. Keep the wheels and headlights as separate parts."""
+
+LIVE_PLAN_8B_CAR_SHAPED = """1. body | box | width 400 height 80 depth 180 corner 25 | on the ground
+2. cabin | box | width 240 height 70 depth 160 roof 130 corner 12 | on top of body
+3. front_window | pocket | width 150 height 40 depth 4 | on top of cabin at its front end
+4. back_window | pocket | width 150 height 40 depth 4 | on top of cabin at its back end
+5. front_left_wheel | cylinder | radius 50 height 30 | in front of body at its left end
+6. front_right_wheel | cylinder | radius 50 height 30 | in front of body at its right end
+7. back_left_wheel | cylinder | radius 50 height 30 | behind body at its left end
+8. back_right_wheel | cylinder | radius 50 height 30 | behind body at its right end
+9. front_left_headlight | cylinder | radius 12 height 6 | on top of body at its right end
+10. front_right_headlight | cylinder | radius 12 height 6 | on top of body at its right end
+11. hole | cylinder | radius 20 height 30 | in back_right_wheel
+after: merge body and cabin into one solid"""
+
+
+def test_the_spec_puts_the_windows_in_the_cabin_sides_and_the_lamps_on_the_nose(client, token):
+    import asyncio
+    from oprel.integrations.scene3d import integration, tools
+    from oprel.integrations.scene3d.engine.compiler import compile_scene
+    from oprel.integrations.scene3d.store import get_scene
+    from oprel.tools.base import ToolContext
+    plan = integration.clean_plan(LIVE_PLAN_8B_CAR_SHAPED, CAR_SPEC_SHAPED)
+    assert "front_window | pocket | width 150 height 40 depth 4 | in front of cabin" in plan
+    assert "back_window | pocket | width 150 height 40 depth 4 | behind cabin" in plan
+    assert "front_left_headlight | cylinder | radius 12 height 6 | right of body" in plan
+    assert "front_right_headlight | cylinder | radius 12 height 6 | right of body" in plan
+    (_, args), = integration.plan_calls(plan)
+    ctx = ToolContext(user_id=1, connection_id="", config={}, secrets={}, conversation_id=CONV, plan=plan)
+    data = asyncio.run(tools.add_objects(ctx, args))
+    assert not data["warnings"], data["warnings"]
+    objs = get_scene(CONV)["objects"]
+    scene = compile_scene(objs)
+    cabin = next(o for o in objs if o["id"] == "cabin")
+    assert {c.get("side") for c in cabin["cuts"]} == {"front", "back"}
+    body = scene.objects["body"].bbox
+    lamps = [scene.objects[f"front_{s}_headlight"].bbox for s in ("left", "right")]
+    for lo, hi in lamps:
+        assert float(lo[0]) >= float(body[1][0]) - 1e-6 and float(body[0][1]) < float(lo[1])
+    assert abs(float(lamps[0][0][2] - lamps[1][0][2])) > 0.05

@@ -41,7 +41,7 @@ def test_every_shape_is_watertight_and_rests_on_the_ground(shape):
 
 READY_MADE = ["table", "chair", "stool", "bench", "bookshelf", "bed", "sofa", "lamp",
               "vase", "bottle", "cup", "bowl", "plant_pot", "wine_glass"]
-PROFILE_SHAPES = ["lathe", "extrude"]  # tested in test_scene3d_profiles.py
+PROFILE_SHAPES = ["lathe", "extrude", "web"]  # tested in test_scene3d_profiles.py (web: test_scene3d_tools.py)
 PATH_SHAPES = ["pipe", "elbow", "tee", "reducer", "beam", "spring", "handle", "sweep"]  # test_scene3d_paths.py
 PART_SHAPES = ["bolt", "nut", "washer", "gear", "flange"]  # test_scene3d_parts.py
 
@@ -336,7 +336,7 @@ def test_group_without_parts_is_flagged():
 
 
 def test_shape_signatures_are_prompt_friendly():
-    assert get_shape("box").signature() == "box(width, height, depth)"
+    assert get_shape("box").signature() == "box(width, height, depth, rounded?, taper?, eye?, roof?, corner?)"
     # segments is accepted but left out of the signature: it costs tokens and the default is fine.
     assert get_shape("cylinder").signature() == "cylinder(radius?, radius_top?, radius_bottom?, height)"
 
@@ -347,3 +347,59 @@ def test_size_param_a_shape_does_not_have_is_an_error():
     from oprel.integrations.scene3d.engine import SceneError, compile_scene
     with pytest.raises(SceneError, match=r"rectangle has no 'height'.*Expected rectangle\(width, depth, thickness\?\)"):
         compile_scene([{"id": "wall", "shape": "rectangle", "params": {"width": 4, "depth": 0.2, "height": 2.5}}])
+
+
+def test_a_box_can_have_round_eyes_a_half_round_top_and_a_taper():
+    from math import pi
+    box = get_shape("box")
+
+    def built(**extra):
+        return box.builder(box.validate({"width": 0.04, "height": 0.012, "depth": 0.02, **extra}))
+
+    eye = built(rounded="right")  # a clevis lug: the right end a half-disc as tall as the lug
+    r = 0.006
+    assert eye.volume == pytest.approx(((0.04 - r) * 0.012 + pi * r * r / 2) * 0.02, rel=5e-3)
+    assert np.allclose(eye.extents, [0.04, 0.012, 0.02])
+    both = built(rounded="both")
+    assert both.volume == pytest.approx(((0.04 - 2 * r) * 0.012 + pi * r * r) * 0.02, rel=5e-3)
+    lobe = box.builder(box.validate({"width": 0.05, "height": 0.025, "depth": 0.02, "rounded": "top"}))
+    assert lobe.volume == pytest.approx(pi * 0.025 ** 2 / 2 * 0.02, rel=5e-3)  # a half-disc standing on its flat side
+    tapered = box.builder(box.validate({"width": 0.18, "height": 0.04, "depth": 0.02, "taper": 0.75}))
+    assert abs(tapered.volume - 0.18 * (0.04 + 0.03) / 2 * 0.02) < 1e-9 and tapered.is_watertight
+
+
+def test_round_ends_wider_than_the_box_are_an_error():
+    with pytest.raises(SceneError, match="rounded ends need a width of at least the height"):
+        compile_scene([{"id": "lug", "shape": "box",
+                        "params": {"width": 0.01, "height": 0.02, "depth": 0.01, "rounded": "both"}}])
+
+
+def test_eye_bosses_wider_than_the_bar_stand_on_the_ground_flush_with_the_end():
+    from oprel.integrations.scene3d.engine.shapes.primitives import box_eyes
+    box = get_shape("box")
+    p = box.validate({"width": 0.04, "height": 0.01, "depth": 0.02, "rounded": "right", "eye": 0.013})
+    lug = box.builder(p)
+    assert np.allclose(lug.bounds, [[-0.02, 0, -0.01], [0.02, 0.013, 0.01]], atol=1e-6)
+    (side, x, y, r), = box_eyes(p)
+    assert side == 1 and abs(x - 0.0135) < 1e-9 and abs(y - 0.0065) < 1e-9 and abs(r - 0.0065) < 1e-9
+    # an eye no wider than the bar is just its round end
+    assert box_eyes({**p, "eye": 0.008}) == box_eyes({**p, "eye": None}) == [(1, 0.015, 0.005, 0.005)]
+
+
+def test_a_box_can_have_a_shorter_roof_and_rounded_corners():
+    from math import pi
+    box = get_shape("box")
+
+    def built(**extra):
+        return box.builder(box.validate({"width": 0.24, "height": 0.07, "depth": 0.16, **extra}))
+
+    cabin = built(roof=0.13)  # a car's cabin: windscreen and rear window slope in
+    assert cabin.volume == pytest.approx((0.24 + 0.13) / 2 * 0.07 * 0.16, rel=1e-6)
+    assert np.allclose(cabin.extents, [0.24, 0.07, 0.16])
+    top = cabin.vertices[cabin.vertices[:, 1] > cabin.vertices[:, 1].max() - 1e-9]
+    assert float(np.ptp(top[:, 0])) == pytest.approx(0.13)
+    soft = built(corner=0.02)  # each corner loses a square less a quarter disc
+    assert soft.volume == pytest.approx((0.24 * 0.07 - 4 * (1 - pi / 4) * 0.02 ** 2) * 0.16, rel=5e-3)
+    assert np.allclose(soft.extents, [0.24, 0.07, 0.16])
+    with pytest.raises(Exception, match="roof"):
+        built(roof=0.3)

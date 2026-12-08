@@ -13,8 +13,9 @@ from typing import Any
 
 from oprel.integrations.base import ConnectionTestResult, Integration
 from oprel.integrations.scene3d.engine.registry import shape_names
-from oprel.integrations.scene3d.plan import clean_plan
-from oprel.integrations.scene3d.tools import build_tools, scene_summary
+from oprel.integrations.scene3d.plan import clean_plan, follow_spec, plan_objects
+from oprel.integrations.scene3d.engine.intent import SHAPE_WORDS
+from oprel.integrations.scene3d.tools import ADD_INTRO, build_tools, scene_summary, shape_catalogue
 from oprel.tools.base import Tool
 
 # Short on purpose: it is resent every turn and local models often have a 4k context.
@@ -93,6 +94,13 @@ pouring cup "from 1.5 cm to 5 cm": radius_bottom 0.015 radius_top 0.05); sphere 
 other shapes keep their own params (bolt size "M10" length, gear teeth module, pipe length size "DN50").
 Y is up, the ground is y=0; right = +X, front = +Z. Long = x, deep = z, tall = y; something running front to back \
 has its long size as depth.
+Solid blocks, bars, arms, lugs and plates standing up are boxes (an upright plate: width, height, thin depth); \
+rectangle only lies flat, pipe only if hollow.
+Reading specs: "N long, M wide, K tall" = width N, depth M, height K ("thick" = the thin size); a bar "running \
+right" is long in width. "Starting at the right side of X" / "at the right end of X" (not on it) = right of X. \
+"From A to B, touching both" / "joining A and B" = between A and B. "Two lugs with a G gap between them" = the \
+second in front of the first, gap G. A hole "through both" = one hole line in each. A hole "in X" or "through X" \
+= "hole in X".
 One numbered line per object, in build order, each placed against something listed before it or already drawn:
 N. id | shape | params | where
 id = the user's own name for it (casting, riser, sprue), never the shape name (not "box"). Each id once: one \
@@ -120,8 +128,10 @@ Example, "a desk 1.2 m wide with a lamp on its left end and a chair in front":
 # "a sprue well", "an ingate", "another box", "two posts": each a new thing in the request
 _A_THING = re.compile(r"\b(a|an|another|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?!few\b|bit\b|lot\b)",
                       re.IGNORECASE)
-_AFTER_WORDS = re.compile(r"\b(one solid|single solid|merge|fuse|combine|weld)\b", re.IGNORECASE)
-_DRAW_WORDS = re.compile(r"\b(draw|create|add|make|build|design|model|place|put|attach|join|connect)\b", re.IGNORECASE)
+_AFTER_WORDS = re.compile(r"\b(one (merged |fused )?solid|single solid|merged?|fused?|combined?|weld(ed)?)\b",
+                          re.IGNORECASE)
+_SMOOTH_WORDS = re.compile(r"\b(smooth(ly|ed)?|organic|topolog\w*|fillet(ed|s)?|blend(ed)?)\b", re.IGNORECASE)
+_DRAW_WORDS = re.compile(r"\b(draw|create|add|make|build|design|model|place|put|attach|join|connect)\w*\b", re.IGNORECASE)
 
 
 class Scene3DIntegration(Integration):
@@ -148,17 +158,60 @@ class Scene3DIntegration(Integration):
         Three or more new things, or new things plus a step on what is drawn ("... and make everything
         one solid"). Live with Qwen3-8B, two-part requests came out better in one step: the planner
         renamed the casting and put the runner "between" the casting and the ingate.
+        A list of four or more parts is a drawing whatever the verb: "Bracket, mm, one merged solid:
+        an upright plate ...; a hub block ...; two bars joining ..." had none, went to the tool step
+        unplanned, and Qwen3-8B sent nine parts with no layout, all on one spot.
         """
-        if not _DRAW_WORDS.search(text):
-            return False
         things = len(_A_THING.findall(text))
+        listed = text.count(";") + 1 if ";" in text else 0
+        drawing = bool(_DRAW_WORDS.search(text))
+        if max(things, listed) >= 4 and (drawing or not text.rstrip().endswith("?")):
+            return True
+        if not drawing:
+            return False
         return things >= 3 or (things >= 2 and bool(_AFTER_WORDS.search(text)))
 
-    def clean_plan(self, plan: str) -> str:
-        return clean_plan(plan)
+    def clean_plan(self, plan: str, text: str = "") -> str:
+        plan = follow_spec(clean_plan(plan), text)
+        merge_line = re.compile(r"^(\s*after\s*:.*\b(?:merge|fuse|combine|weld|one solid).*)$", re.IGNORECASE | re.MULTILINE)
+        smooth = bool(_SMOOTH_WORDS.search(text))
+        organic = bool(re.search(r"\b(organic|topolog\w*)\b", text, re.IGNORECASE))
+        if (_AFTER_WORDS.search(text) or organic) and not merge_line.search(plan):
+            # Qwen3-4B (live): "Bracket, mm, one merged solid: ..." planned with no merge step.
+            plan += "\nafter: merge everything into one solid"
+        if smooth:
+            # "topology-optimised", "organic", "smooth": the parts blended with fillets (engine/organic.py)
+            plan = merge_line.sub(lambda m: m[1] if _SMOOTH_WORDS.search(m[1])
+                                  else re.sub(r"\bsolid\b", "smooth solid", m[1]) if re.search(r"\bsolid\b", m[1])
+                                  else m[1] + ", smooth", plan)
+        lines = plan.splitlines()  # Qwen3-8B (live) wrote its merge step twice
+        return "\n".join(l for i, l in enumerate(lines)
+                         if not (l.strip().lower().startswith("after") and l.strip() in (x.strip() for x in lines[:i])))
 
     def plan_request(self, text: str, plan: str) -> str:
         return f"{text}\n\nPlan (draw exactly this):\n{plan}"
+
+    plan_drawn_note = ("The plan is drawn already (see the result). Fix its warnings with scene_update_objects, do any "
+                       "\"after:\" step not done yet, then reply in one or two sentences.")
+
+    def plan_calls(self, plan: str) -> list[tuple[str, dict[str, Any]]]:
+        """The plan's objects in one scene_add_objects call; the tools fix and report as for the model's own."""
+        objects = plan_objects(plan)
+        return [("scene_add_objects", {"plan": "drawn from the plan", "objects": objects})] if objects else []
+
+    def planned_tool_schema(self, schema: dict[str, Any], plan: str) -> dict[str, Any]:
+        """
+        The add tool with only the plan's shapes in full (the rest by name). Live with Qwen3-4B at 4k:
+        hint, tools and a ten-line plan came to ~3,860 tokens, no room left to answer; the full
+        shape list alone is ~900.
+        """
+        fn = schema.get("function") or {}
+        if fn.get("name") != "scene_add_objects":
+            return schema
+        words = {w.lower() for w in re.findall(r"[A-Za-z_]+", plan)}
+        names = {n for n in shape_names() if n in words} | {"group", "box", "cylinder"}
+        names |= {SHAPE_WORDS[w][0] for w in words if w in SHAPE_WORDS}
+        return {**schema, "function": {**fn, "description": ADD_INTRO + shape_catalogue(names)}}
 
     async def test_connection(self, config: dict[str, Any], secrets: dict[str, str]) -> ConnectionTestResult:
         return ConnectionTestResult(ok=True, message="Built in: always available.")
